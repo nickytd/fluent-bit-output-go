@@ -1,6 +1,6 @@
 module github.com/nickytd/fluent-bit-output-go/tools
 
-go 1.27.4
+go 1.27.5
 
 tool (
 	github.com/d2lang/d2
