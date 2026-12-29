@@ -288,3 +288,206 @@ func TestConsumerDeletesUnmarshalablePayload(t *testing.T) {
 		t.Fatalf("corrupt payload must not reach Export, got %d calls", exp.callCount())
 	}
 }
+
+// blockingExporter succeeds immediately for the first passThrough calls, then
+// blocks every later call until release is closed or ctx is cancelled. It
+// signals on blocked the first time a call starts blocking.
+type blockingExporter struct {
+	passThrough int
+	release     chan struct{}
+	blocked     chan struct{}
+	once        sync.Once
+	mu          sync.Mutex
+	calls       int
+}
+
+func newBlockingExporter(passThrough int) *blockingExporter {
+	return &blockingExporter{
+		passThrough: passThrough,
+		release:     make(chan struct{}),
+		blocked:     make(chan struct{}),
+	}
+}
+
+func (e *blockingExporter) Export(ctx context.Context, _ plog.Logs) error {
+	e.mu.Lock()
+	e.calls++
+	n := e.calls
+	e.mu.Unlock()
+	if n <= e.passThrough {
+		return nil
+	}
+	e.once.Do(func() { close(e.blocked) })
+	select {
+	case <-e.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *blockingExporter) Shutdown(context.Context) error { return nil }
+
+func newBlockingTestQueue(t *testing.T, exp *blockingExporter) *Queue {
+	t.Helper()
+	q, err := New(quietLogger(), t.TempDir(), exp, noop.NewMeterProvider())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(q.Shutdown)
+	return q
+}
+
+func waitBlocked(t *testing.T, exp *blockingExporter) {
+	t.Helper()
+	select {
+	case <-exp.blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("exporter never reached the blocking call")
+	}
+}
+
+// TestConsumerDeletesPerBatch verifies that the consumer deletes exported
+// keys after each bounded batch, not at the end of the whole backlog. A crash
+// mid-drain therefore replays at most one batch.
+func TestConsumerDeletesPerBatch(t *testing.T) {
+	const total = 2*batchMaxEntries + 50
+	exp := newBlockingExporter(batchMaxEntries)
+
+	// Write the whole backlog in one txn, then wake the consumer, so the
+	// drain starts with every entry already present.
+	q := newBlockingTestQueue(t, exp)
+	data, err := (&plog.ProtoMarshaler{}).MarshalLogs(newLogsWithBody("batch"))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := q.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketName)
+		for i := range total {
+			var key [8]byte
+			binary.BigEndian.PutUint64(key[:], uint64(i+1))
+			if err := b.Put(key[:], data); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	q.mu.Lock()
+	q.cond.Signal()
+	q.mu.Unlock()
+
+	// The first batch exports, then the first entry of the second batch
+	// blocks. By then the first batch must already be deleted.
+	waitBlocked(t, exp)
+	if n := bucketKeyCount(t, q.db); n != total-batchMaxEntries {
+		t.Fatalf("expected %d keys after first batch, got %d", total-batchMaxEntries, n)
+	}
+
+	close(exp.release)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && bucketKeyCount(t, q.db) != 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := bucketKeyCount(t, q.db); n != 0 {
+		t.Fatalf("expected empty bucket after release, got %d keys", n)
+	}
+}
+
+// TestEnqueueNotBlockedBySlowExport verifies that a slow Export does not
+// block Enqueue, even when Enqueue must grow (and remap) the bbolt file. An
+// open read txn holds bbolt's mmap read lock, and a remap needs the write
+// lock, so the consumer must not hold a txn across Export.
+func TestEnqueueNotBlockedBySlowExport(t *testing.T) {
+	exp := newBlockingExporter(0)
+	q := newBlockingTestQueue(t, exp)
+
+	small, err := (&plog.ProtoMarshaler{}).MarshalLogs(newLogsWithBody("slow"))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := q.Enqueue(small); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	waitBlocked(t, exp)
+
+	// Large payloads force the file (and mmap) to grow several times.
+	big := make([]byte, 4<<20)
+	done := make(chan error, 1)
+	go func() {
+		for range 8 {
+			if err := q.Enqueue(big); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(exp.release) // unblock so cleanup can finish
+		t.Fatal("Enqueue blocked while Export was in flight")
+	}
+	close(exp.release)
+}
+
+// TestReadBatchRespectsLimits checks the entry and byte caps, and that a
+// single entry larger than the byte cap is still returned on its own so the
+// queue cannot stall on it.
+func TestReadBatchRespectsLimits(t *testing.T) {
+	q := newTestQueue(t, &stubExporter{alwaysFail: true})
+	// Stop the consumer so it does not race with the direct reads below.
+	q.cancelFn()
+	<-q.done
+
+	put := func(seq uint64, size int) {
+		t.Helper()
+		var key [8]byte
+		binary.BigEndian.PutUint64(key[:], seq)
+		if err := q.db.Update(func(tx *bolt.Tx) error {
+			return tx.Bucket(bucketName).Put(key[:], make([]byte, size))
+		}); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+	}
+
+	put(1, 10)
+	put(2, 10)
+	put(3, 10)
+	put(4, 100)
+	put(5, 10)
+
+	tests := []struct {
+		name       string
+		maxEntries int
+		maxBytes   int
+		wantSeqs   []uint64
+	}{
+		{name: "entry cap", maxEntries: 2, maxBytes: 1 << 20, wantSeqs: []uint64{1, 2}},
+		{name: "byte cap", maxEntries: 10, maxBytes: 25, wantSeqs: []uint64{1, 2}},
+		{name: "byte cap exact", maxEntries: 10, maxBytes: 30, wantSeqs: []uint64{1, 2, 3}},
+		{name: "oversized first entry", maxEntries: 10, maxBytes: 5, wantSeqs: []uint64{1}},
+		{name: "all", maxEntries: 10, maxBytes: 1 << 20, wantSeqs: []uint64{1, 2, 3, 4, 5}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			batch, err := q.readBatch(tt.maxEntries, tt.maxBytes)
+			if err != nil {
+				t.Fatalf("readBatch: %v", err)
+			}
+			if len(batch) != len(tt.wantSeqs) {
+				t.Fatalf("got %d entries, want %d", len(batch), len(tt.wantSeqs))
+			}
+			for i, e := range batch {
+				if got := binary.BigEndian.Uint64(e.key); got != tt.wantSeqs[i] {
+					t.Fatalf("entry %d: got seq %d, want %d", i, got, tt.wantSeqs[i])
+				}
+			}
+		})
+	}
+}
