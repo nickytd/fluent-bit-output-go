@@ -4,11 +4,14 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +19,8 @@ import (
 	bolt "go.etcd.io/bbolt"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/otel/metric/noop"
+
+	"github.com/nickytd/fluent-bit-output-go/internal/exporter"
 )
 
 // stubExporter counts Export calls and can be programmed to fail the first
@@ -80,9 +85,14 @@ func quietLogger() *slog.Logger {
 }
 
 // newTestQueue creates a Queue backed by a temp dir and registers cleanup.
-func newTestQueue(t *testing.T, exp *stubExporter) *Queue {
+func newTestQueue(t *testing.T, exp exporter.Exporter) *Queue {
 	t.Helper()
-	q, err := New(quietLogger(), t.TempDir(), exp, noop.NewMeterProvider())
+	return newTestQueueWithLogger(t, exp, quietLogger())
+}
+
+func newTestQueueWithLogger(t *testing.T, exp exporter.Exporter, logger *slog.Logger) *Queue {
+	t.Helper()
+	q, err := New(logger, t.TempDir(), exp, noop.NewMeterProvider())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -328,16 +338,6 @@ func (e *blockingExporter) Export(ctx context.Context, _ plog.Logs) error {
 
 func (e *blockingExporter) Shutdown(context.Context) error { return nil }
 
-func newBlockingTestQueue(t *testing.T, exp *blockingExporter) *Queue {
-	t.Helper()
-	q, err := New(quietLogger(), t.TempDir(), exp, noop.NewMeterProvider())
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(q.Shutdown)
-	return q
-}
-
 func waitBlocked(t *testing.T, exp *blockingExporter) {
 	t.Helper()
 	select {
@@ -356,7 +356,7 @@ func TestConsumerDeletesPerBatch(t *testing.T) {
 
 	// Write the whole backlog in one txn, then wake the consumer, so the
 	// drain starts with every entry already present.
-	q := newBlockingTestQueue(t, exp)
+	q := newTestQueue(t, exp)
 	data, err := (&plog.ProtoMarshaler{}).MarshalLogs(newLogsWithBody("batch"))
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -401,7 +401,7 @@ func TestConsumerDeletesPerBatch(t *testing.T) {
 // lock, so the consumer must not hold a txn across Export.
 func TestEnqueueNotBlockedBySlowExport(t *testing.T) {
 	exp := newBlockingExporter(0)
-	q := newBlockingTestQueue(t, exp)
+	q := newTestQueue(t, exp)
 
 	small, err := (&plog.ProtoMarshaler{}).MarshalLogs(newLogsWithBody("slow"))
 	if err != nil {
@@ -411,6 +411,7 @@ func TestEnqueueNotBlockedBySlowExport(t *testing.T) {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	waitBlocked(t, exp)
+	sizeBefore := fileSize(t, q.db.Path())
 
 	// Large payloads force the file (and mmap) to grow several times.
 	big := make([]byte, 4<<20)
@@ -434,6 +435,75 @@ func TestEnqueueNotBlockedBySlowExport(t *testing.T) {
 		t.Fatal("Enqueue blocked while Export was in flight")
 	}
 	close(exp.release)
+
+	// Guard against a vacuous pass: the writes must have grown the file
+	// past its starting mmap, which forces bbolt to remap. Without growth,
+	// a read txn held across Export would not block Enqueue at all.
+	if sizeAfter := fileSize(t, q.db.Path()); sizeAfter < sizeBefore+16<<20 {
+		t.Fatalf("file did not grow enough to force a remap: %d -> %d bytes", sizeBefore, sizeAfter)
+	}
+}
+
+func fileSize(t *testing.T, path string) int64 {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	return fi.Size()
+}
+
+// TestShutdownDuringExportIsNotAFailure verifies that cancelling the
+// consumer while an Export is in flight leaves the entry queued and does not
+// log an export error.
+func TestShutdownDuringExportIsNotAFailure(t *testing.T) {
+	exp := newBlockingExporter(0)
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	q, err := New(logger, t.TempDir(), exp, noop.NewMeterProvider())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	data, err := (&plog.ProtoMarshaler{}).MarshalLogs(newLogsWithBody("shutdown"))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := q.Enqueue(data); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	waitBlocked(t, exp)
+
+	// Stop the consumer, but keep the DB open to inspect it.
+	q.cancelFn()
+	<-q.done
+	if n := bucketKeyCount(t, q.db); n != 1 {
+		t.Fatalf("entry must stay queued after shutdown, got %d keys", n)
+	}
+	q.Shutdown()
+
+	if out := logBuf.String(); strings.Contains(out, "export error") {
+		t.Fatalf("shutdown was logged as an export error:\n%s", out)
+	}
+}
+
+// syncBuffer is a bytes.Buffer that is safe for concurrent use by the
+// consumer goroutine (writer) and the test (reader).
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // TestReadBatchRespectsLimits checks the entry and byte caps, and that a
@@ -472,6 +542,7 @@ func TestReadBatchRespectsLimits(t *testing.T) {
 		{name: "byte cap", maxEntries: 10, maxBytes: 25, wantSeqs: []uint64{1, 2}},
 		{name: "byte cap exact", maxEntries: 10, maxBytes: 30, wantSeqs: []uint64{1, 2, 3}},
 		{name: "oversized first entry", maxEntries: 10, maxBytes: 5, wantSeqs: []uint64{1}},
+		{name: "zero entries clamps to one", maxEntries: 0, maxBytes: 1 << 20, wantSeqs: []uint64{1}},
 		{name: "all", maxEntries: 10, maxBytes: 1 << 20, wantSeqs: []uint64{1, 2, 3, 4, 5}},
 	}
 	for _, tt := range tests {
