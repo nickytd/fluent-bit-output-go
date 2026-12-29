@@ -24,10 +24,13 @@ const (
 	exportBackoffMax     = 30 * time.Second
 )
 
-// Bounds for one drain batch. The consumer copies at most this much out of
-// bbolt in a short read txn, exports it with no txn open, then deletes it.
-// This keeps read txns short, so Enqueue never waits on a network call to
-// remap the file, and caps the crash-replay window at one batch.
+// Bounds for one drain batch. The consumer copies at most this many entries,
+// or this many payload bytes, out of bbolt in a short read txn. It exports
+// them with no txn open, then deletes them. This keeps read txns short, so
+// Enqueue never waits on a network call to remap the file, and caps the
+// crash-replay window at one batch. The byte cap bounds the copied protobuf
+// payloads only: one entry larger than the cap is still read on its own, and
+// each entry is decoded into plog.Logs one at a time during export.
 const (
 	batchMaxEntries = 100
 	batchMaxBytes   = 4 << 20
@@ -70,45 +73,55 @@ func runConsumer(ctx context.Context, q *Queue, logger *slog.Logger, exp exporte
 			continue
 		}
 
-		// Drain one bounded batch per iteration. No bbolt txn is open while
-		// Export runs, so Enqueue can grow and remap the file meanwhile.
-		exportFailed := q.drainBatch(ctx, logger, exp, unmarshaler)
-
-		if exportFailed {
-			if !sleepCtx(ctx, backoff) {
-				return
+		// Drain bounded batches back to back until the queue is empty. No
+		// bbolt txn is open while Export runs, so Enqueue can grow and remap
+		// the file meanwhile. Only an empty queue goes back to the q.mu /
+		// cond.Wait check above, so a backlog does not contend with Enqueue
+		// on q.mu once per batch.
+		for ctx.Err() == nil {
+			n, failed := q.drainBatch(ctx, logger, exp, unmarshaler)
+			if failed {
+				if !sleepCtx(ctx, backoff) {
+					return
+				}
+				backoff = min(backoff*2, exportBackoffMax)
+				break
 			}
-			backoff = min(backoff*2, exportBackoffMax)
-		} else {
 			backoff = exportBackoffInitial
+			if n == 0 {
+				break
+			}
 		}
 	}
 }
 
 // drainBatch reads one bounded batch, exports it, and deletes the entries
-// that it handled. It returns true when the caller must back off.
+// that it handled. It returns the number of entries read (0 means the queue
+// is empty) and whether the caller must back off.
 func (q *Queue) drainBatch(
 	ctx context.Context,
 	logger *slog.Logger,
 	exp exporter.Exporter,
 	unmarshaler plog.Unmarshaler,
-) bool {
+) (int, bool) {
 	batch, err := q.readBatch(batchMaxEntries, batchMaxBytes)
 	if err != nil {
 		logger.Error("consumer: read queue", "err", err)
-		return true
+		return 0, true
 	}
 	keys, failed := q.exportBatch(ctx, logger, exp, unmarshaler, batch)
 	if err := q.deleteKeys(keys); err != nil {
 		logger.Error("consumer: delete exported payloads", "err", err)
-		return true
+		return len(batch), true
 	}
-	return failed
+	return len(batch), failed
 }
 
 // exportBatch exports the entries in batch in order. It returns the keys to
 // delete (exported and undecodable entries) and whether an Export failed. It
-// stops at the first failure, so retries keep FIFO order.
+// stops at the first failure, so retries keep FIFO order. It also stops when
+// ctx is cancelled. The remaining entries stay queued for the next start, and
+// a shutdown is not logged or counted as an export failure.
 func (q *Queue) exportBatch(
 	ctx context.Context,
 	logger *slog.Logger,
@@ -118,6 +131,9 @@ func (q *Queue) exportBatch(
 ) ([][]byte, bool) {
 	keys := make([][]byte, 0, len(batch))
 	for _, e := range batch {
+		if ctx.Err() != nil {
+			return keys, false
+		}
 		logs, err := unmarshaler.UnmarshalLogs(e.data)
 		if err != nil {
 			// A payload we cannot decode will never succeed on retry,
@@ -128,6 +144,9 @@ func (q *Queue) exportBatch(
 		}
 
 		if err := exp.Export(ctx, logs); err != nil {
+			if ctx.Err() != nil {
+				return keys, false
+			}
 			logger.Error("consumer: export error, preserving payload for retry", "err", err)
 			if q.exports != nil {
 				q.exports.Add(ctx, 1, q.attrFailure)
@@ -174,11 +193,12 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// readBatch copies up to maxEntries entries, or maxBytes of payload, from the
-// front of the queue in one short read txn. It always returns the first entry
-// when the queue is not empty, even if that entry alone exceeds maxBytes, so
-// one large entry cannot stall the queue.
+// readBatch copies up to maxEntries entries, or maxBytes of payload (value
+// bytes), from the front of the queue in one short read txn. It always
+// returns the first entry when the queue is not empty, even if that entry
+// alone exceeds maxBytes or maxEntries is below 1, so the queue cannot stall.
 func (q *Queue) readBatch(maxEntries, maxBytes int) ([]entry, error) {
+	maxEntries = max(maxEntries, 1)
 	var batch []entry
 	err := q.db.View(func(tx *bolt.Tx) error {
 		c := tx.Bucket(bucketName).Cursor()
