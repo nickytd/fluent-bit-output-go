@@ -30,11 +30,12 @@ import (
 const maxHTTPResponseReadBytes = 1 << 20 // 1 MiB cap on OTLP response body
 
 type httpExporter struct {
-	endpoint string
-	headers  http.Header
-	client   *http.Client
-	logger   *slog.Logger
-	rejected metric.Int64Counter
+	endpoint    string
+	headers     http.Header
+	compression Compression
+	client      *http.Client
+	logger      *slog.Logger
+	rejected    metric.Int64Counter
 }
 
 // NewHTTP returns an Exporter that POSTs OTLP/HTTP protobuf to endpoint+"/v1/logs".
@@ -48,8 +49,9 @@ type httpExporter struct {
 // headers (may be nil) are attached to every request after Content-Type.
 // logger records the proxy in use at startup, and a warning when the backend
 // reports an OTLP partial success.
-func NewHTTP(endpoint string, timeout time.Duration, tlsCfg *tls.Config, mp metric.MeterProvider, headers http.Header, logger *slog.Logger) Exporter {
-	return newHTTPExporter(endpoint, timeout, tlsCfg, mp, headers, logger, http.ProxyFromEnvironment)
+// opts can set the request compression (WithCompression).
+func NewHTTP(endpoint string, timeout time.Duration, tlsCfg *tls.Config, mp metric.MeterProvider, headers http.Header, logger *slog.Logger, opts ...Option) Exporter {
+	return newHTTPExporter(endpoint, timeout, tlsCfg, mp, headers, logger, http.ProxyFromEnvironment, opts...)
 }
 
 // proxyFunc selects the proxy for a request, like http.Transport.Proxy.
@@ -63,13 +65,15 @@ func newHTTPExporter(
 	headers http.Header,
 	logger *slog.Logger,
 	proxy proxyFunc,
+	opts ...Option,
 ) Exporter {
 	target := logsEndpoint(endpoint)
 	transport := newHTTPTransport(tlsCfg, proxy)
 	logProxy(logger, target, proxy, tlsCfg != nil)
 	return &httpExporter{
-		endpoint: target,
-		headers:  headers,
+		endpoint:    target,
+		headers:     headers,
+		compression: applyOptions(opts).compression,
 		client: &http.Client{
 			Timeout:   timeout,
 			Transport: newMetricsRoundTripper(transport, mp),
@@ -190,12 +194,20 @@ func (e *httpExporter) Export(ctx context.Context, logs plog.Logs) error {
 	if err != nil {
 		return fmt.Errorf("marshal proto: %w", err)
 	}
+	if e.compression == CompressionGzip {
+		if body, err = gzipBytes(body); err != nil {
+			return err
+		}
+	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/x-protobuf")
+	if e.compression == CompressionGzip {
+		httpReq.Header.Set("Content-Encoding", "gzip")
+	}
 	maps.Copy(httpReq.Header, e.headers)
 
 	resp, err := e.client.Do(httpReq)

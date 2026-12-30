@@ -25,6 +25,7 @@ import (
 )
 
 type grpcExporter struct {
+	callOpts []grpc.CallOption
 	client   plogotlp.GRPCClient
 	conn     *grpc.ClientConn
 	timeout  time.Duration
@@ -37,7 +38,8 @@ type grpcExporter struct {
 // tlsCfg (may be nil) selects transport credentials: nil → insecure, non-nil → TLS.
 // mp is used to register gRPC client metrics via stats/opentelemetry; pass a noop provider to disable.
 // logger records a warning when the backend reports an OTLP partial success.
-func NewGRPC(endpoint string, timeout time.Duration, tlsCfg *tls.Config, mp metric.MeterProvider, logger *slog.Logger) (Exporter, error) {
+// opts can set the request compression (WithCompression).
+func NewGRPC(endpoint string, timeout time.Duration, tlsCfg *tls.Config, mp metric.MeterProvider, logger *slog.Logger, opts ...Option) (Exporter, error) {
 	creds := insecure.NewCredentials()
 	if tlsCfg != nil {
 		creds = credentials.NewTLS(tlsCfg)
@@ -51,7 +53,12 @@ func NewGRPC(endpoint string, timeout time.Duration, tlsCfg *tls.Config, mp metr
 	if err != nil {
 		return nil, fmt.Errorf("grpc dial: %w", err)
 	}
+	var callOpts []grpc.CallOption
+	if applyOptions(opts).compression == CompressionGzip {
+		callOpts = append(callOpts, grpc.UseCompressor(grpcCompressorName))
+	}
 	return &grpcExporter{
+		callOpts: callOpts,
 		client:   plogotlp.NewGRPCClient(conn),
 		conn:     conn,
 		timeout:  timeout,
@@ -67,7 +74,7 @@ func (e *grpcExporter) Export(ctx context.Context, logs plog.Logs) error {
 		defer cancel()
 	}
 	req := plogotlp.NewExportRequestFromLogs(logs)
-	resp, err := e.client.Export(ctx, req)
+	resp, err := e.client.Export(ctx, req, e.callOpts...)
 	if err != nil {
 		return grpcStatusError(err)
 	}

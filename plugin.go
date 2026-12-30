@@ -111,6 +111,13 @@ var pluginConfigMap = []output.ConfigMap{
 	},
 	{
 		Type:     output.FLB_CONFIG_MAP_STR,
+		Name:     "compression",
+		DefValue: "gzip",
+		Flags:    0,
+		Desc:     "Request compression for otlp_http and otlp_grpc: gzip or none. Defaults to gzip.",
+	},
+	{
+		Type:     output.FLB_CONFIG_MAP_STR,
 		Name:     "tls_ca_file",
 		DefValue: "",
 		Flags:    0,
@@ -238,6 +245,12 @@ func FLBPluginInit(plugin unsafe.Pointer) int {
 		return output.FLB_ERROR
 	}
 
+	compression, err := exporter.ParseCompression(output.FLBPluginConfigKey(plugin, "compression"))
+	if err != nil {
+		inst.logger.Error("invalid compression", "err", err)
+		return output.FLB_ERROR
+	}
+
 	tlsCfg, err := exporter.NewDynamicTLSConfig(exporter.TLSSettings{
 		CAFile:             output.FLBPluginConfigKey(plugin, "tls_ca_file"),
 		CertFile:           output.FLBPluginConfigKey(plugin, "tls_cert_file"),
@@ -259,7 +272,7 @@ func FLBPluginInit(plugin unsafe.Pointer) int {
 	var exp exporter.Exporter
 	switch {
 	case otlpGRPC != "":
-		exp, err = exporter.NewGRPC(otlpGRPC, timeout, tlsCfg, mp, inst.logger)
+		exp, err = exporter.NewGRPC(otlpGRPC, timeout, tlsCfg, mp, inst.logger, exporter.WithCompression(compression))
 		if err != nil {
 			inst.logger.Error("failed to create grpc exporter", "err", err)
 			return output.FLB_ERROR
@@ -270,7 +283,7 @@ func FLBPluginInit(plugin unsafe.Pointer) int {
 			inst.logger.Error("invalid otlp_http_headers", "err", err)
 			return output.FLB_ERROR
 		}
-		exp = exporter.NewHTTP(otlpHTTP, timeout, tlsCfg, mp, headers, inst.logger)
+		exp = exporter.NewHTTP(otlpHTTP, timeout, tlsCfg, mp, headers, inst.logger, exporter.WithCompression(compression))
 	default:
 		exp = exporter.NewStdout()
 	}
