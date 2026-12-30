@@ -59,6 +59,16 @@ func newRejectedCounter(mp metric.MeterProvider) metric.Int64Counter {
 	return c
 }
 
+// CloseIdleConnections forwards to the wrapped transport. Without it,
+// http.Client.CloseIdleConnections (called from Shutdown) would not reach
+// the transport, and an old exporter's keep-alive connections would stay
+// open after a hot reload.
+func (rt *metricsRoundTripper) CloseIdleConnections() {
+	if c, ok := rt.inner.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
 func (rt *metricsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	start := time.Now()
 

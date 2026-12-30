@@ -95,9 +95,22 @@ If neither `otlp_grpc` nor `otlp_http` is set, records are emitted as OTLP
 JSON on stdout — useful for local debugging. Setting both is rejected at
 init time.
 
-Both exporters honour the standard proxy environment variables
-(`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) of the Fluent Bit process. The
-OTLP/HTTP exporter uses HTTP/2 when the endpoint supports it over TLS.
+The exporters honour the proxy environment variables of the Fluent Bit
+process:
+
+- OTLP/HTTP uses `HTTPS_PROXY` for `https://` endpoints, `HTTP_PROXY` for
+  `http://` endpoints, and `NO_PROXY` for exceptions. It logs the proxy in use
+  at startup (credentials redacted).
+- OTLP/gRPC uses `HTTPS_PROXY` and `NO_PROXY` (grpc-go ignores `HTTP_PROXY`).
+
+Give the proxy itself as an `http://` URL (for example
+`HTTPS_PROXY=http://proxy:3128`). TLS to the collector is still end to end
+through the CONNECT tunnel. An `https://` proxy URL cannot be combined with
+the `tls_*` settings, because Go would apply them to the proxy connection as
+well; the plugin warns at startup and the exports fail with an explanation.
+
+OTLP/HTTP uses HTTP/2 when the endpoint supports it over TLS, with a PING
+health check that closes dead connections.
 
 ## Observability
 

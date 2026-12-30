@@ -7,11 +7,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -43,11 +46,29 @@ type httpExporter struct {
 // The transport honours HTTPS_PROXY, HTTP_PROXY, and NO_PROXY.
 // mp is used to create request/byte/duration instruments; pass a noop provider to disable.
 // headers (may be nil) are attached to every request after Content-Type.
-// logger records a warning when the backend reports an OTLP partial success.
+// logger records the proxy in use at startup, and a warning when the backend
+// reports an OTLP partial success.
 func NewHTTP(endpoint string, timeout time.Duration, tlsCfg *tls.Config, mp metric.MeterProvider, headers http.Header, logger *slog.Logger) Exporter {
-	transport := newHTTPTransport(tlsCfg)
+	return newHTTPExporter(endpoint, timeout, tlsCfg, mp, headers, logger, http.ProxyFromEnvironment)
+}
+
+// proxyFunc selects the proxy for a request, like http.Transport.Proxy.
+type proxyFunc func(*http.Request) (*url.URL, error)
+
+func newHTTPExporter(
+	endpoint string,
+	timeout time.Duration,
+	tlsCfg *tls.Config,
+	mp metric.MeterProvider,
+	headers http.Header,
+	logger *slog.Logger,
+	proxy proxyFunc,
+) Exporter {
+	target := logsEndpoint(endpoint)
+	transport := newHTTPTransport(tlsCfg, proxy)
+	logProxy(logger, target, proxy, tlsCfg != nil)
 	return &httpExporter{
-		endpoint: logsEndpoint(endpoint),
+		endpoint: target,
 		headers:  headers,
 		client: &http.Client{
 			Timeout:   timeout,
@@ -58,18 +79,98 @@ func NewHTTP(endpoint string, timeout time.Duration, tlsCfg *tls.Config, mp metr
 	}
 }
 
-// newHTTPTransport returns a clone of http.DefaultTransport with tlsCfg set.
-// Starting from the default (instead of a bare http.Transport) keeps:
-//   - Proxy: http.ProxyFromEnvironment, so HTTPS_PROXY, HTTP_PROXY, and
-//     NO_PROXY are honoured;
+// HTTP/2 health check: send a PING after this much read inactivity, and close
+// the connection if the PING is not answered in time. Without it, a
+// half-open connection (for example after a NAT or conntrack timeout) could
+// block the single consumer until the request timeout, or forever with
+// timeout 0.
+const (
+	http2SendPingTimeout = 30 * time.Second
+	http2PingTimeout     = 15 * time.Second
+)
+
+// newHTTPTransport returns a clone of http.DefaultTransport with tlsCfg and
+// proxy set. Starting from the default (instead of a bare http.Transport)
+// keeps:
 //   - ForceAttemptHTTP2, so a custom TLSClientConfig does not turn off
 //     HTTP/2;
 //   - dial, keep-alive, and TLS handshake timeouts, and idle-connection
 //     limits.
-func newHTTPTransport(tlsCfg *tls.Config) *http.Transport {
-	t := http.DefaultTransport.(*http.Transport).Clone()
+//
+// If something has replaced http.DefaultTransport with another
+// RoundTripper, an equivalent transport is built instead of panicking inside
+// the cgo plugin.
+func newHTTPTransport(tlsCfg *tls.Config, proxy proxyFunc) *http.Transport {
+	var t *http.Transport
+	if def, ok := http.DefaultTransport.(*http.Transport); ok {
+		t = def.Clone()
+	} else {
+		t = &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
 	t.TLSClientConfig = tlsCfg
+	t.Proxy = guardHTTPSProxy(proxy, tlsCfg != nil)
+	t.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: http2SendPingTimeout,
+		PingTimeout:     http2PingTimeout,
+	}
 	return t
+}
+
+// errHTTPSProxyWithTLS explains why an https:// proxy cannot be used together
+// with the plugin's TLS settings.
+var errHTTPSProxyWithTLS = errors.New("otlp http: an https:// proxy cannot be combined with the plugin's TLS settings " +
+	"(tls_ca_file, tls_cert_file, tls_key_file, tls_insecure_skip_verify), because Go would apply them to the proxy " +
+	"connection too; set the proxy URL to http://host:port instead (TLS to the collector stays end to end through " +
+	"the CONNECT tunnel)")
+
+// guardHTTPSProxy wraps proxy. net/http uses the transport's TLSClientConfig
+// for the TLS connection to an https:// proxy as well as to the collector, so
+// the plugin's collector-specific settings (a private CA, a client
+// certificate, skip-verify) would be applied to the proxy. With plugin TLS
+// settings, an https:// proxy therefore fails with a clear error. An http://
+// proxy is not affected: TLS to the collector runs inside the CONNECT tunnel.
+func guardHTTPSProxy(proxy proxyFunc, customTLS bool) proxyFunc {
+	if proxy == nil || !customTLS {
+		return proxy
+	}
+	return func(req *http.Request) (*url.URL, error) {
+		u, err := proxy(req)
+		if err == nil && u != nil && u.Scheme == "https" {
+			return nil, errHTTPSProxyWithTLS
+		}
+		return u, err
+	}
+}
+
+// logProxy logs, once at startup, whether exports to target go through a
+// proxy. Credentials in the proxy URL are redacted.
+func logProxy(logger *slog.Logger, target string, proxy proxyFunc, customTLS bool) {
+	if proxy == nil {
+		return
+	}
+	req, err := http.NewRequest(http.MethodPost, target, nil)
+	if err != nil {
+		return
+	}
+	u, err := proxy(req)
+	if err != nil || u == nil {
+		return
+	}
+	if u.Scheme == "https" && customTLS {
+		logger.Warn("otlp http: exports will fail: "+errHTTPSProxyWithTLS.Error(), "proxy", u.Redacted())
+		return
+	}
+	logger.Info("otlp http: exporting through proxy", "proxy", u.Redacted())
 }
 
 // logsEndpoint normalizes a configured OTLP/HTTP base into the logs URL,
