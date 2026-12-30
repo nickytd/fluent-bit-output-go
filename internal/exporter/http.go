@@ -40,11 +40,12 @@ type httpExporter struct {
 // resolve to the same target.
 // timeout is applied as http.Client.Timeout; zero means no timeout.
 // tlsCfg (may be nil) is set on the HTTP transport; nil uses system defaults.
+// The transport honours HTTPS_PROXY, HTTP_PROXY, and NO_PROXY.
 // mp is used to create request/byte/duration instruments; pass a noop provider to disable.
 // headers (may be nil) are attached to every request after Content-Type.
 // logger records a warning when the backend reports an OTLP partial success.
 func NewHTTP(endpoint string, timeout time.Duration, tlsCfg *tls.Config, mp metric.MeterProvider, headers http.Header, logger *slog.Logger) Exporter {
-	transport := &http.Transport{TLSClientConfig: tlsCfg}
+	transport := newHTTPTransport(tlsCfg)
 	return &httpExporter{
 		endpoint: logsEndpoint(endpoint),
 		headers:  headers,
@@ -55,6 +56,20 @@ func NewHTTP(endpoint string, timeout time.Duration, tlsCfg *tls.Config, mp metr
 		logger:   logger,
 		rejected: newRejectedCounter(mp),
 	}
+}
+
+// newHTTPTransport returns a clone of http.DefaultTransport with tlsCfg set.
+// Starting from the default (instead of a bare http.Transport) keeps:
+//   - Proxy: http.ProxyFromEnvironment, so HTTPS_PROXY, HTTP_PROXY, and
+//     NO_PROXY are honoured;
+//   - ForceAttemptHTTP2, so a custom TLSClientConfig does not turn off
+//     HTTP/2;
+//   - dial, keep-alive, and TLS handshake timeouts, and idle-connection
+//     limits.
+func newHTTPTransport(tlsCfg *tls.Config) *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = tlsCfg
+	return t
 }
 
 // logsEndpoint normalizes a configured OTLP/HTTP base into the logs URL,
