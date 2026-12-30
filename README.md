@@ -161,8 +161,12 @@ least that long, up to 5 minutes.
 
 A batch is dropped only when retrying can never succeed:
 
-- the backend rejected that batch itself: HTTP `400` or `413`, or gRPC
-  `InvalidArgument`;
+- the backend rejected that batch itself:
+  - HTTP `400` with an OTLP `google.rpc.Status` body (a `400` without one,
+    such as a proxy's HTML error page, is retried);
+  - HTTP `413`, or gRPC `ResourceExhausted` for a message over the size
+    limit;
+  - gRPC `InvalidArgument`;
 - the stored payload cannot be decoded.
 
 Dropped batches are logged at ERROR level and counted as
@@ -171,6 +175,10 @@ including authentication errors (`401`/`403`, `Unauthenticated`,
 `PermissionDenied`), unknown endpoints, and server faults. These affect every
 batch, so dropping on them would lose all data during a misconfiguration or
 an outage.
+
+As a safety net, after 3 rejections in a row with no successful export in
+between, the plugin assumes the backend is misconfigured. It stops dropping,
+keeps the batches, and backs off until an export succeeds.
 
 The exporter backend is one of: stdout JSON (debugging), OTLP/HTTP, or
 OTLP/gRPC.

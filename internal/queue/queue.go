@@ -45,6 +45,11 @@ type Queue struct {
 	closed     atomic.Bool // set true in Shutdown before db.Close; guards Depth()
 	instanceID string
 
+	// rejectStreak counts permanent rejections in a row since the last export
+	// success (see maxConsecutiveRejections). Only the consumer goroutine
+	// uses it.
+	rejectStreak int
+
 	// OTel instruments — created from the MeterProvider passed to New.
 	enqueued    metric.Int64Counter
 	exports     metric.Int64Counter

@@ -624,16 +624,75 @@ func TestConsumerDropsPermanentlyRejectedEntry(t *testing.T) {
 	q := newTestQueue(t, exp)
 	enqueueBodies(t, q, 3)
 
-	waitEmpty(t, q, 300*time.Millisecond)
-	if n := len(exp.callTimes()); n != 3 {
-		t.Fatalf("got %d Export calls, want 3 (1 rejected + 2 exported)", n)
+	waitEmpty(t, q, 5*time.Second)
+	calls := exp.callTimes()
+	if len(calls) != 3 {
+		t.Fatalf("got %d Export calls, want 3 (1 rejected + 2 exported)", len(calls))
+	}
+	// No backoff after a drop: the initial backoff is 500 ms.
+	if gap := calls[2].Sub(calls[0]); gap >= exportBackoffInitial {
+		t.Fatalf("calls spread over %v, want no backoff after the drop", gap)
+	}
+}
+
+// TestConsumerStopsDroppingWhenEverythingIsRejected verifies the circuit
+// breaker: after maxConsecutiveRejections drops in a row, the backend looks
+// misconfigured, so the consumer keeps the next rejected entry and backs off
+// instead of deleting the whole backlog. The first success resets it.
+func TestConsumerStopsDroppingWhenEverythingIsRejected(t *testing.T) {
+	perm := &exporter.PermanentError{Err: errors.New("status 400")}
+	errs := make([]error, maxConsecutiveRejections+1) // one rejection past the limit, then success
+	for i := range errs {
+		errs[i] = perm
+	}
+	exp := &scriptedExporter{errs: errs}
+	q := newTestQueue(t, exp)
+	const total = maxConsecutiveRejections + 2
+	enqueueBodies(t, q, total)
+
+	waitEmpty(t, q, 5*time.Second)
+	calls := exp.callTimes()
+	// maxConsecutiveRejections dropped; the next entry is rejected once,
+	// kept, and retried with success; then the last entry is exported.
+	if want := maxConsecutiveRejections + 3; len(calls) != want {
+		t.Fatalf("got %d Export calls, want %d", len(calls), want)
+	}
+	kept := maxConsecutiveRejections // index of the first kept rejection
+	if gap := calls[kept+1].Sub(calls[kept]); gap < exportBackoffInitial {
+		t.Fatalf("retried the kept entry after %v, want a backoff of at least %v", gap, exportBackoffInitial)
+	}
+	if gap := calls[kept-1].Sub(calls[0]); gap >= exportBackoffInitial {
+		t.Fatalf("drops before the limit took %v, want no backoff", gap)
+	}
+}
+
+// TestConsumerRejectionStreakResetsOnSuccess verifies that an export success
+// between rejections resets the circuit breaker, so isolated bad batches keep
+// being dropped.
+func TestConsumerRejectionStreakResetsOnSuccess(t *testing.T) {
+	perm := &exporter.PermanentError{Err: errors.New("status 400")}
+	var errs []error
+	for range maxConsecutiveRejections + 1 {
+		errs = append(errs, perm, nil) // rejection, success, rejection, success, ...
+	}
+	exp := &scriptedExporter{errs: errs}
+	q := newTestQueue(t, exp)
+	enqueueBodies(t, q, len(errs))
+
+	waitEmpty(t, q, 5*time.Second)
+	calls := exp.callTimes()
+	if len(calls) != len(errs) {
+		t.Fatalf("got %d Export calls, want %d (every rejection dropped, none kept)", len(calls), len(errs))
+	}
+	if gap := calls[len(calls)-1].Sub(calls[0]); gap >= exportBackoffInitial {
+		t.Fatalf("calls spread over %v, want no backoff", gap)
 	}
 }
 
 // TestConsumerHonorsRetryDelay verifies that the consumer waits at least the
 // delay that the backend asked for, even when it is longer than the backoff.
 func TestConsumerHonorsRetryDelay(t *testing.T) {
-	const delay = 1200 * time.Millisecond // longer than the 500 ms initial backoff
+	const delay = 700 * time.Millisecond // longer than the 500 ms initial backoff
 	exp := &scriptedExporter{errs: []error{&exporter.RetryAfterError{Err: errors.New("status 429"), Delay: delay}}}
 	q := newTestQueue(t, exp)
 	enqueueBodies(t, q, 1)
