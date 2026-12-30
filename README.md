@@ -95,6 +95,10 @@ If neither `otlp_grpc` nor `otlp_http` is set, records are emitted as OTLP
 JSON on stdout — useful for local debugging. Setting both is rejected at
 init time.
 
+Both exporters honour the standard proxy environment variables
+(`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) of the Fluent Bit process. The
+OTLP/HTTP exporter uses HTTP/2 when the endpoint supports it over TLS.
+
 ## Observability
 
 The plugin starts a small HTTP server exposing:
