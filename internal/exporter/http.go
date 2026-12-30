@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	spb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 const maxHTTPResponseReadBytes = 1 << 20 // 1 MiB cap on OTLP response body
@@ -86,7 +89,7 @@ func (e *httpExporter) Export(ctx context.Context, logs plog.Logs) error {
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("otlp http: status %d", resp.StatusCode)
+		return httpStatusError(resp)
 	}
 
 	// The backend has already accepted the records (2xx), so parsing the
@@ -128,6 +131,61 @@ func (e *httpExporter) Export(ctx context.Context, logs plog.Logs) error {
 func (e *httpExporter) Shutdown(_ context.Context) error {
 	e.client.CloseIdleConnections()
 	return nil
+}
+
+// httpStatusError builds the error for a non-2xx response.
+//   - 400 and 413 reject this batch: retrying cannot help, so the error is
+//     permanent. The message from the google.rpc.Status body is included,
+//     because the batch is dropped and the reason is all that is left.
+//   - Every other status is retryable. The OTLP spec calls most other 4xx/5xx
+//     codes non-retryable, but they mean a wrong endpoint, bad credentials,
+//     or a server fault, which affect every batch. Dropping on them would
+//     drop all data during a misconfiguration or an outage.
+//   - A Retry-After header (seconds or an HTTP date) sets the retry delay.
+func httpStatusError(resp *http.Response) error {
+	err := fmt.Errorf("otlp http: status %d", resp.StatusCode)
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+		if msg := statusMessage(resp.Body); msg != "" {
+			err = fmt.Errorf("otlp http: status %d: %s", resp.StatusCode, msg)
+		}
+		return &PermanentError{Err: err}
+	}
+	if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+		return &RetryAfterError{Err: err, Delay: d}
+	}
+	return err
+}
+
+// statusMessage returns the message of a google.rpc.Status response body, or
+// "" if the body is not one.
+func statusMessage(body io.Reader) string {
+	data, err := io.ReadAll(io.LimitReader(body, maxHTTPResponseReadBytes))
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	var st spb.Status
+	if err := proto.Unmarshal(data, &st); err != nil {
+		return ""
+	}
+	return st.GetMessage()
+}
+
+// parseRetryAfter parses a Retry-After value: delay seconds or an HTTP date.
+func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
+	if v == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if when, err := http.ParseTime(v); err == nil {
+		return max(when.Sub(now), 0), true
+	}
+	return 0, false
 }
 
 // ParseHeaders parses a semicolon-separated list of "Name=Value" pairs into an
