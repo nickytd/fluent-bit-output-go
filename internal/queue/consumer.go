@@ -12,6 +12,7 @@ import (
 
 	bolt "go.etcd.io/bbolt"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/otel/metric"
 
 	"github.com/nickytd/fluent-bit-output-go/internal/exporter"
 )
@@ -23,6 +24,17 @@ const (
 	exportBackoffInitial = 500 * time.Millisecond
 	exportBackoffMax     = 30 * time.Second
 )
+
+// maxRetryDelay caps the delay that a backend can request (HTTP Retry-After,
+// gRPC RetryInfo), so a bad header cannot stall the queue for hours.
+const maxRetryDelay = 5 * time.Minute
+
+// retrySleep returns how long to wait before retrying a failed export: the
+// current backoff, or the delay that the backend asked for if that is longer
+// (capped at maxRetryDelay).
+func retrySleep(backoff, requested time.Duration) time.Duration {
+	return max(backoff, min(requested, maxRetryDelay))
+}
 
 // Bounds for one drain batch. The consumer copies at most this many entries,
 // or this many payload bytes, out of bbolt in a short read txn. It exports
@@ -79,9 +91,9 @@ func runConsumer(ctx context.Context, q *Queue, logger *slog.Logger, exp exporte
 		// cond.Wait check above, so a backlog does not contend with Enqueue
 		// on q.mu once per batch.
 		for ctx.Err() == nil {
-			n, failed := q.drainBatch(ctx, logger, exp, unmarshaler)
+			n, failed, requested := q.drainBatch(ctx, logger, exp, unmarshaler)
 			if failed {
-				if !sleepCtx(ctx, backoff) {
+				if !sleepCtx(ctx, retrySleep(backoff, requested)) {
 					return
 				}
 				backoff = min(backoff*2, exportBackoffMax)
@@ -97,71 +109,94 @@ func runConsumer(ctx context.Context, q *Queue, logger *slog.Logger, exp exporte
 
 // drainBatch reads one bounded batch, exports it, and deletes the entries
 // that it handled. It returns the number of entries read (0 means the queue
-// is empty) and whether the caller must back off.
+// is empty), whether the caller must back off, and the retry delay that the
+// backend asked for (0 if none).
 func (q *Queue) drainBatch(
 	ctx context.Context,
 	logger *slog.Logger,
 	exp exporter.Exporter,
 	unmarshaler plog.Unmarshaler,
-) (int, bool) {
+) (int, bool, time.Duration) {
 	batch, err := q.readBatch(batchMaxEntries, batchMaxBytes)
 	if err != nil {
 		logger.Error("consumer: read queue", "err", err)
-		return 0, true
+		return 0, true, 0
 	}
-	keys, failed := q.exportBatch(ctx, logger, exp, unmarshaler, batch)
-	if err := q.deleteKeys(keys); err != nil {
+	res := q.exportBatch(ctx, logger, exp, unmarshaler, batch)
+	if err := q.deleteKeys(res.keys); err != nil {
 		logger.Error("consumer: delete exported payloads", "err", err)
-		return len(batch), true
+		return len(batch), true, 0
 	}
-	return len(batch), failed
+	return len(batch), res.failed, res.retryDelay
 }
 
-// exportBatch exports the entries in batch in order. It returns the keys to
-// delete (exported and undecodable entries) and whether an Export failed. It
-// stops at the first failure, so retries keep FIFO order. It also stops when
-// ctx is cancelled. The remaining entries stay queued for the next start, and
-// a shutdown is not logged or counted as an export failure.
+// batchResult is the outcome of exportBatch.
+type batchResult struct {
+	keys       [][]byte      // entries to delete: exported, undecodable, or permanently rejected
+	failed     bool          // an Export failed with a retryable error
+	retryDelay time.Duration // delay the backend asked for, 0 if none
+}
+
+// exportBatch exports the entries in batch in order. It stops at the first
+// retryable failure, so retries keep FIFO order. An entry that cannot be
+// decoded, or that the backend permanently rejects, is dropped: it would
+// never succeed, and keeping it would block the queue behind it forever.
+// exportBatch also stops when ctx is cancelled. The remaining entries stay
+// queued for the next start, and a shutdown is not logged or counted as an
+// export failure.
 func (q *Queue) exportBatch(
 	ctx context.Context,
 	logger *slog.Logger,
 	exp exporter.Exporter,
 	unmarshaler plog.Unmarshaler,
 	batch []entry,
-) ([][]byte, bool) {
-	keys := make([][]byte, 0, len(batch))
+) batchResult {
+	res := batchResult{keys: make([][]byte, 0, len(batch))}
 	for _, e := range batch {
 		if ctx.Err() != nil {
-			return keys, false
+			return res
 		}
 		logs, err := unmarshaler.UnmarshalLogs(e.data)
 		if err != nil {
 			// A payload we cannot decode will never succeed on retry,
 			// so drop it rather than pin the queue on a poison record.
 			logger.Error("consumer: unmarshal error, dropping payload", "err", err)
-			keys = append(keys, e.key)
+			q.countExport(ctx, q.attrDropped)
+			res.keys = append(res.keys, e.key)
 			continue
 		}
 
 		if err := exp.Export(ctx, logs); err != nil {
 			if ctx.Err() != nil {
-				return keys, false
+				return res
+			}
+			if exporter.IsPermanent(err) {
+				logger.Error("consumer: backend permanently rejected payload, dropping it",
+					"err", err, "log_records", logs.LogRecordCount())
+				q.countExport(ctx, q.attrDropped)
+				res.keys = append(res.keys, e.key)
+				continue
 			}
 			logger.Error("consumer: export error, preserving payload for retry", "err", err)
-			if q.exports != nil {
-				q.exports.Add(ctx, 1, q.attrFailure)
-			}
+			q.countExport(ctx, q.attrFailure)
+			res.failed = true
+			res.retryDelay, _ = exporter.RetryDelay(err)
 			// Stop on the first failure: further keys are almost certainly
 			// going to hit the same error, and deleting later successes
 			// while leaving earlier failures would reorder retries.
-			return keys, true
+			return res
 		}
-		if q.exports != nil {
-			q.exports.Add(ctx, 1, q.attrSuccess)
-		}
-		keys = append(keys, e.key)
+		q.countExport(ctx, q.attrSuccess)
+		res.keys = append(res.keys, e.key)
 	}
-	return keys, false
+	return res
+}
+
+// countExport adds one export attempt with the given outcome attributes.
+func (q *Queue) countExport(ctx context.Context, outcome metric.MeasurementOption) {
+	if q.exports != nil {
+		q.exports.Add(ctx, 1, outcome)
+	}
 }
 
 // deleteKeys removes keys from the queue in one write txn.

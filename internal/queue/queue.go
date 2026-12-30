@@ -51,6 +51,7 @@ type Queue struct {
 	attrEnqueue metric.MeasurementOption // pre-built {instance} attr for Enqueue hot path
 	attrSuccess metric.MeasurementOption // pre-built {instance, status=success}
 	attrFailure metric.MeasurementOption // pre-built {instance, status=failure}
+	attrDropped metric.MeasurementOption // pre-built {instance, status=dropped}
 
 	// depthReg is the handle for the depth-gauge callback. Because the plugin's
 	// MeterProvider is a process-wide singleton that outlives individual queue
@@ -137,6 +138,10 @@ func (q *Queue) initMetrics(mp metric.MeterProvider, logger *slog.Logger) {
 		attribute.String("instance", q.instanceID),
 		attribute.String("status", "failure"),
 	)
+	q.attrDropped = metric.WithAttributes(
+		attribute.String("instance", q.instanceID),
+		attribute.String("status", "dropped"),
+	)
 
 	var err error
 	q.enqueued, err = meter.Int64Counter(
@@ -150,7 +155,7 @@ func (q *Queue) initMetrics(mp metric.MeterProvider, logger *slog.Logger) {
 
 	q.exports, err = meter.Int64Counter(
 		"flbgoout.queue.exports",
-		metric.WithDescription("Total queue drain attempts by outcome."),
+		metric.WithDescription("Total queue drain attempts by outcome: success, failure (kept for retry), or dropped (undecodable or permanently rejected by the backend)."),
 		metric.WithUnit("{attempt}"),
 	)
 	if err != nil {
