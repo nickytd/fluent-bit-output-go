@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -37,11 +38,28 @@ const maxConsecutiveRejections = 3
 // gRPC RetryInfo), so a bad header cannot stall the queue for hours.
 const maxRetryDelay = 5 * time.Minute
 
-// retrySleep returns how long to wait before retrying a failed export: the
-// current backoff, or the delay that the backend asked for if that is longer
-// (capped at maxRetryDelay).
-func retrySleep(backoff, requested time.Duration) time.Duration {
-	return max(backoff, min(requested, maxRetryDelay))
+// jitterFraction spreads retry sleeps, so a fleet of pods that failed in the
+// same outage does not retry in lockstep when the backend comes back.
+const jitterFraction = 0.2
+
+// retrySleep returns how long to wait before retrying a failed export, for a
+// random value r in [0, 1):
+//   - the current backoff, with ±jitterFraction jitter;
+//   - or, if longer, the delay that the backend asked for, capped at
+//     maxRetryDelay. The backend's delay is a minimum, so jitter only adds
+//     to it (0 to +jitterFraction).
+func retrySleep(backoff, requested time.Duration, r float64) time.Duration {
+	jittered := time.Duration(float64(backoff) * (1 - jitterFraction + 2*jitterFraction*r))
+	if requested <= 0 {
+		return jittered
+	}
+	floor := min(requested, maxRetryDelay)
+	return max(jittered, time.Duration(float64(floor)*(1+jitterFraction*r)))
+}
+
+// jitteredRetrySleep is retrySleep with a random r.
+func jitteredRetrySleep(backoff, requested time.Duration) time.Duration {
+	return retrySleep(backoff, requested, rand.Float64()) // #nosec G404 -- jitter for retry timing, not a security value
 }
 
 // Bounds for one drain batch. The consumer copies at most this many entries,
@@ -86,7 +104,7 @@ func runConsumer(ctx context.Context, q *Queue, logger *slog.Logger, exp exporte
 		}
 		if err != nil {
 			logger.Error("consumer: check queue contents", "err", err)
-			if !sleepCtx(ctx, backoff) {
+			if !sleepCtx(ctx, jitteredRetrySleep(backoff, 0)) {
 				return
 			}
 			backoff = min(backoff*2, exportBackoffMax)
@@ -101,7 +119,7 @@ func runConsumer(ctx context.Context, q *Queue, logger *slog.Logger, exp exporte
 		for ctx.Err() == nil {
 			n, failed, requested := q.drainBatch(ctx, logger, exp, unmarshaler)
 			if failed {
-				if !sleepCtx(ctx, retrySleep(backoff, requested)) {
+				if !sleepCtx(ctx, jitteredRetrySleep(backoff, requested)) {
 					return
 				}
 				backoff = min(backoff*2, exportBackoffMax)
