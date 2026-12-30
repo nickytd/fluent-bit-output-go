@@ -112,7 +112,7 @@ var pluginConfigMap = []output.ConfigMap{
 	{
 		Type:     output.FLB_CONFIG_MAP_STR,
 		Name:     "compression",
-		DefValue: "gzip",
+		DefValue: string(exporter.DefaultCompression),
 		Flags:    0,
 		Desc:     "Request compression for otlp_http and otlp_grpc: gzip or none. Defaults to gzip.",
 	},

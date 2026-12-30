@@ -85,7 +85,7 @@ pipeline:
 | `otlp_http` | *(none)* | OTLP HTTP base URL (e.g. `http://localhost:4318`; `/v1/logs` is appended automatically) |
 | `otlp_http_headers` | *(none)* | Semicolon-separated extra HTTP headers for every OTLP/HTTP request (e.g. `Authorization=Bearer token;X-Tenant=acme`). Semicolons are used as delimiter so header values may contain commas (e.g. `VL-Stream-Fields=host.name,severity`). |
 | `timeout` | `10s` | Per-request export timeout. Zero means no timeout. |
-| `compression` | `gzip` | Request compression for `otlp_http` and `otlp_grpc`: `gzip` or `none`. The OTLP spec requires every server to accept gzip. Log payloads typically shrink several times over. |
+| `compression` | `gzip` | Request compression for `otlp_http` and `otlp_grpc`: `gzip` or `none`. The OTLP spec requires every server to accept gzip. Log payloads typically shrink several times over. If the backend shows that it cannot decode gzip (HTTP `415`, or gRPC "Decompressor is not installed"), the exporter logs a warning and sends uncompressed from then on. A non-compliant backend that answers gzip with `400` instead needs `compression: none`. |
 | `tls_ca_file` | *(none)* | Path to a PEM CA certificate for verifying the remote endpoint. Re-read on every TLS handshake. |
 | `tls_cert_file` | *(none)* | Path to a PEM client certificate for mTLS. Requires `tls_key_file`. Re-read on every TLS handshake. |
 | `tls_key_file` | *(none)* | Path to a PEM client key for mTLS. Requires `tls_cert_file`. Re-read on every TLS handshake. |
@@ -144,7 +144,7 @@ Exported metrics (OTel instrument names; Prometheus applies its own
 | `flbgoout.queue.exports` | counter | `{attempt}` | Queue drain attempts by outcome (labels `instance`, `status` = `success`, `failure` (kept for retry), or `dropped`) |
 | `flbgoout.queue.depth` | gauge | `{batch}` | Un-drained log batches currently in the queue (label `instance`) |
 | `flbgoout.http.requests` | counter | `{request}` | OTLP/HTTP export requests by outcome (label `status`) |
-| `flbgoout.http.bytes_sent` | counter | `By` | Bytes sent in OTLP/HTTP request bodies |
+| `flbgoout.http.bytes_sent` | counter | `By` | Bytes sent in OTLP/HTTP request bodies, as on the wire (compressed when `compression: gzip`) |
 | `flbgoout.http.duration` | histogram | `s` | OTLP/HTTP export request duration |
 | `flbgoout.export.rejected_log_records` | counter | `{record}` | Log records rejected by the backend via OTLP partial success (label `transport`) |
 | `flbgoout.plugin.reloads` | counter | `{reload}` | Fluent Bit plugin hot-reloads observed since process start |

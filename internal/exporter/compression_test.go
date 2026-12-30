@@ -4,6 +4,7 @@
 package exporter
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,7 +21,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/otel/metric/noop"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/status"
 )
 
 func TestParseCompression(t *testing.T) {
@@ -61,7 +66,7 @@ func TestHTTPExporterCompression(t *testing.T) {
 	}{
 		{name: "gzip", opts: []Option{WithCompression(CompressionGzip)}, wantEncoding: "gzip"},
 		{name: "none", opts: []Option{WithCompression(CompressionNone)}},
-		{name: "default without option", opts: nil},
+		{name: "default without option is gzip", opts: nil, wantEncoding: "gzip"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -183,4 +188,177 @@ func TestGRPCExporterCompression(t *testing.T) {
 			}
 		})
 	}
+}
+
+// encodingRecorder is an OTLP/HTTP test server that records each request's
+// Content-Encoding and answers 415 to gzip when rejectGzip is set.
+func encodingRecorder(t *testing.T, rejectGzip bool) (*httptest.Server, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		enc := r.Header.Get("Content-Encoding")
+		mu.Lock()
+		seen = append(seen, enc)
+		mu.Unlock()
+		if rejectGzip && enc == "gzip" {
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(seen)
+	}
+}
+
+// TestHTTPExporterFallsBackWhenGzipUnsupported checks that a 415 to a gzip
+// request switches the exporter to uncompressed for good: the batch is sent
+// again at once without compression, and later batches are not compressed.
+func TestHTTPExporterFallsBackWhenGzipUnsupported(t *testing.T) {
+	srv, seen := encodingRecorder(t, true)
+	var logBuf syncBuffer
+	exp := NewHTTP(srv.URL, 5*time.Second, nil, noop.NewMeterProvider(), nil,
+		slog.New(slog.NewTextHandler(&logBuf, nil)), WithCompression(CompressionGzip))
+	defer func() { _ = exp.Shutdown(context.Background()) }()
+
+	for i := range 2 {
+		if err := exp.Export(context.Background(), oneLog()); err != nil {
+			t.Fatalf("Export %d: %v", i, err)
+		}
+	}
+	if got, want := seen(), []string{"gzip", "", ""}; !slices.Equal(got, want) {
+		t.Fatalf("Content-Encoding per request = %q, want %q", got, want)
+	}
+	if n := strings.Count(logBuf.String(), "level=WARN"); n != 1 {
+		t.Fatalf("got %d WARN lines, want 1:\n%s", n, logBuf.String())
+	}
+}
+
+// TestHTTPExporterHeadersCannotOverrideEncoding checks that otlp_http_headers
+// cannot mislabel the body: Content-Type and Content-Encoding always match
+// what is sent.
+func TestHTTPExporterHeadersCannotOverrideEncoding(t *testing.T) {
+	tests := []struct {
+		name        string
+		compression Compression
+		userValue   string
+		want        string
+	}{
+		{name: "gzip body, user says identity", compression: CompressionGzip, userValue: "identity", want: "gzip"},
+		{name: "plain body, user says gzip", compression: CompressionNone, userValue: "gzip", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, seen := encodingRecorder(t, false)
+			headers := http.Header{"Content-Encoding": {tt.userValue}, "X-Tenant": {"acme"}}
+			exp := NewHTTP(srv.URL, 5*time.Second, nil, noop.NewMeterProvider(), headers,
+				slog.New(slog.DiscardHandler), WithCompression(tt.compression))
+			defer func() { _ = exp.Shutdown(context.Background()) }()
+			if err := exp.Export(context.Background(), oneLog()); err != nil {
+				t.Fatalf("Export: %v", err)
+			}
+			if got := seen(); len(got) != 1 || got[0] != tt.want {
+				t.Fatalf("Content-Encoding = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// scriptedOTLPServer returns errs[i] from call i, then success.
+type scriptedOTLPServer struct {
+	plogotlp.UnimplementedGRPCServer
+	mu    sync.Mutex
+	errs  []error
+	calls int
+}
+
+func (s *scriptedOTLPServer) Export(context.Context, plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.calls
+	s.calls++
+	if n < len(s.errs) {
+		return plogotlp.NewExportResponse(), s.errs[n]
+	}
+	return plogotlp.NewExportResponse(), nil
+}
+
+// TestGRPCExporterFallsBackWhenGzipUnsupported checks the gRPC counterpart of
+// the 415 fallback: grpc-go answers Unimplemented "Decompressor is not
+// installed" when the server has no gzip codec. The exporter then switches to
+// uncompressed for good and resends at once.
+func TestGRPCExporterFallsBackWhenGzipUnsupported(t *testing.T) {
+	rec := &compressionRecorder{}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	s := grpc.NewServer(grpc.StatsHandler(rec))
+	plogotlp.RegisterGRPCServer(s, &scriptedOTLPServer{errs: []error{
+		status.Error(codes.Unimplemented, `grpc: Decompressor is not installed for grpc-encoding "gzip"`),
+	}})
+	go func() { _ = s.Serve(lis) }()
+	t.Cleanup(s.Stop)
+
+	var logBuf syncBuffer
+	exp, err := NewGRPC(lis.Addr().String(), 5*time.Second, nil, noop.NewMeterProvider(),
+		slog.New(slog.NewTextHandler(&logBuf, nil)), WithCompression(CompressionGzip))
+	if err != nil {
+		t.Fatalf("NewGRPC: %v", err)
+	}
+	t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+
+	for i := range 2 {
+		if err := exp.Export(context.Background(), oneLog()); err != nil {
+			t.Fatalf("Export %d: %v", i, err)
+		}
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if want := []string{"gzip", "", ""}; !slices.Equal(rec.seen, want) {
+		t.Fatalf("server saw compression %q, want %q", rec.seen, want)
+	}
+	if n := strings.Count(logBuf.String(), "level=WARN"); n != 1 {
+		t.Fatalf("got %d WARN lines, want 1:\n%s", n, logBuf.String())
+	}
+}
+
+// TestGRPCExporterKeepsGzipOnOtherUnimplemented checks that only the
+// decompressor error triggers the fallback.
+func TestGRPCExporterKeepsGzipOnOtherUnimplemented(t *testing.T) {
+	addr := startFakeGRPC(t, status.Error(codes.Unimplemented, "unknown service"))
+	exp, err := NewGRPC(addr, 5*time.Second, nil, noop.NewMeterProvider(), slog.New(slog.DiscardHandler), WithCompression(CompressionGzip))
+	if err != nil {
+		t.Fatalf("NewGRPC: %v", err)
+	}
+	t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+	if err := exp.Export(context.Background(), oneLog()); err == nil {
+		t.Fatal("want the Unimplemented error")
+	}
+	if !exp.(*grpcExporter).gzipOn() {
+		t.Fatal("gzip was turned off by an unrelated Unimplemented error")
+	}
+}
+
+// syncBuffer is a bytes.Buffer that is safe for concurrent use.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
