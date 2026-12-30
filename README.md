@@ -130,6 +130,8 @@ Exported metrics (OTel instrument names; Prometheus applies its own
 | `flbgoout.http.duration` | histogram | `s` | OTLP/HTTP export request duration |
 | `flbgoout.export.rejected_log_records` | counter | `{record}` | Log records rejected by the backend via OTLP partial success (label `transport`) |
 | `flbgoout.plugin.reloads` | counter | `{reload}` | Fluent Bit plugin hot-reloads observed since process start |
+| `flbgoout.plugin.skipped_records` | counter | `{record}` | Malformed log records that could not be decoded and were dropped (labels `instance`, `reason` = `invalid_record`, `invalid_timestamp`, `body_not_map`, `invalid_group_start`) |
+| `flbgoout.plugin.corrupt_chunks` | counter | `{chunk}` | Chunks with corrupt or truncated bytes; the rest of such a chunk is dropped (label `instance`) |
 
 ## Testing
 
