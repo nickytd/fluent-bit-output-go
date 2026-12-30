@@ -25,7 +25,7 @@ import (
 )
 
 type grpcExporter struct {
-	callOpts []grpc.CallOption
+	gzip     *gzipSwitch
 	client   plogotlp.GRPCClient
 	conn     *grpc.ClientConn
 	timeout  time.Duration
@@ -53,12 +53,8 @@ func NewGRPC(endpoint string, timeout time.Duration, tlsCfg *tls.Config, mp metr
 	if err != nil {
 		return nil, fmt.Errorf("grpc dial: %w", err)
 	}
-	var callOpts []grpc.CallOption
-	if applyOptions(opts).compression == CompressionGzip {
-		callOpts = append(callOpts, grpc.UseCompressor(grpcCompressorName))
-	}
 	return &grpcExporter{
-		callOpts: callOpts,
+		gzip:     newGzipSwitch(applyOptions(opts).compression, logger, "grpc"),
 		client:   plogotlp.NewGRPCClient(conn),
 		conn:     conn,
 		timeout:  timeout,
@@ -74,7 +70,7 @@ func (e *grpcExporter) Export(ctx context.Context, logs plog.Logs) error {
 		defer cancel()
 	}
 	req := plogotlp.NewExportRequestFromLogs(logs)
-	resp, err := e.client.Export(ctx, req, e.callOpts...)
+	resp, err := e.export(ctx, req)
 	if err != nil {
 		return grpcStatusError(err)
 	}
@@ -89,6 +85,33 @@ func (e *grpcExporter) Export(ctx context.Context, logs plog.Logs) error {
 		)
 	}
 	return nil
+}
+
+// export sends req, gzipped while gzip is on. If the server has no gzip
+// decompressor, export turns gzip off for good and sends req again
+// uncompressed.
+func (e *grpcExporter) export(ctx context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+	if !e.gzip.enabled() {
+		return e.client.Export(ctx, req)
+	}
+	resp, err := e.client.Export(ctx, req, grpc.UseCompressor(grpcCompressorName))
+	if err != nil && isDecompressorMissing(err) {
+		e.gzip.disable(err.Error())
+		return e.client.Export(ctx, req)
+	}
+	return resp, err
+}
+
+// gzipOn reports whether requests are still gzipped.
+func (e *grpcExporter) gzipOn() bool { return e.gzip.enabled() }
+
+// isDecompressorMissing reports whether err is grpc-go's answer from a
+// server without the request's compressor: Unimplemented "grpc:
+// Decompressor is not installed for grpc-encoding ...". grpc-go has no
+// dedicated detail for it, so the message is matched.
+func isDecompressorMissing(err error) bool {
+	st, ok := status.FromError(err)
+	return ok && st.Code() == codes.Unimplemented && strings.Contains(st.Message(), "Decompressor is not installed")
 }
 
 // grpcStatusError classifies an Export error.

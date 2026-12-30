@@ -30,12 +30,12 @@ import (
 const maxHTTPResponseReadBytes = 1 << 20 // 1 MiB cap on OTLP response body
 
 type httpExporter struct {
-	endpoint    string
-	headers     http.Header
-	compression Compression
-	client      *http.Client
-	logger      *slog.Logger
-	rejected    metric.Int64Counter
+	endpoint string
+	headers  http.Header
+	gzip     *gzipSwitch
+	client   *http.Client
+	logger   *slog.Logger
+	rejected metric.Int64Counter
 }
 
 // NewHTTP returns an Exporter that POSTs OTLP/HTTP protobuf to endpoint+"/v1/logs".
@@ -71,9 +71,9 @@ func newHTTPExporter(
 	transport := newHTTPTransport(tlsCfg, proxy)
 	logProxy(logger, target, proxy, tlsCfg != nil)
 	return &httpExporter{
-		endpoint:    target,
-		headers:     headers,
-		compression: applyOptions(opts).compression,
+		endpoint: target,
+		headers:  headers,
+		gzip:     newGzipSwitch(applyOptions(opts).compression, logger, "http"),
 		client: &http.Client{
 			Timeout:   timeout,
 			Transport: newMetricsRoundTripper(transport, mp),
@@ -194,21 +194,34 @@ func (e *httpExporter) Export(ctx context.Context, logs plog.Logs) error {
 	if err != nil {
 		return fmt.Errorf("marshal proto: %w", err)
 	}
-	if e.compression == CompressionGzip {
-		if body, err = gzipBytes(body); err != nil {
+	return e.post(ctx, body)
+}
+
+// post sends the marshalled request body, gzipped while gzip is on. A 415
+// to a gzip request means the backend cannot decode gzip: post then turns
+// gzip off for good and sends the same body again uncompressed.
+func (e *httpExporter) post(ctx context.Context, body []byte) error {
+	useGzip := e.gzip.enabled()
+	payload := body
+	if useGzip {
+		var err error
+		if payload, err = gzipBytes(body); err != nil {
 			return err
 		}
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
 	}
-	httpReq.Header.Set("Content-Type", "application/x-protobuf")
-	if e.compression == CompressionGzip {
-		httpReq.Header.Set("Content-Encoding", "gzip")
-	}
+	// User headers first, so they cannot mislabel the body.
 	maps.Copy(httpReq.Header, e.headers)
+	httpReq.Header.Set("Content-Type", "application/x-protobuf")
+	if useGzip {
+		httpReq.Header.Set("Content-Encoding", "gzip")
+	} else {
+		httpReq.Header.Del("Content-Encoding")
+	}
 
 	resp, err := e.client.Do(httpReq)
 	if err != nil {
@@ -216,6 +229,11 @@ func (e *httpExporter) Export(ctx context.Context, logs plog.Logs) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusUnsupportedMediaType && useGzip {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPResponseReadBytes))
+		e.gzip.disable("status 415 to a gzip request")
+		return e.post(ctx, body)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return httpStatusError(resp)
 	}
