@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -86,6 +87,9 @@ func (e *grpcExporter) Export(ctx context.Context, logs plog.Logs) error {
 // grpcStatusError classifies an Export error.
 //   - InvalidArgument rejects this batch: retrying cannot help, so the error
 //     is permanent.
+//   - ResourceExhausted for a message over the size limit is the gRPC
+//     counterpart of HTTP 413, so it is permanent too. Other
+//     ResourceExhausted errors mean the server is overloaded and are retried.
 //   - Every other code is retryable. The OTLP spec calls several other codes
 //     non-retryable (Unauthenticated, PermissionDenied, Unimplemented,
 //     Internal, ...), but they affect every batch, so dropping on them would
@@ -97,7 +101,7 @@ func grpcStatusError(err error) error {
 	if !ok {
 		return wrapped
 	}
-	if st.Code() == codes.InvalidArgument {
+	if st.Code() == codes.InvalidArgument || isMessageTooLarge(st) {
 		return &PermanentError{Err: wrapped}
 	}
 	for _, d := range st.Details() {
@@ -106,6 +110,14 @@ func grpcStatusError(err error) error {
 		}
 	}
 	return wrapped
+}
+
+// isMessageTooLarge reports whether st is grpc-go's size-limit rejection
+// ("grpc: received message larger than max", or "trying to send message
+// larger than max" on the client side). grpc-go has no dedicated code or
+// detail for it, so the message is matched.
+func isMessageTooLarge(st *status.Status) bool {
+	return st.Code() == codes.ResourceExhausted && strings.Contains(st.Message(), "message larger than max")
 }
 
 func (e *grpcExporter) Shutdown(_ context.Context) error {
