@@ -155,9 +155,10 @@ file (`<queue_dir>/<id>.db`) under a monotonically-increasing uint64 key.
 A single background goroutine drains the queue in FIFO order, calling
 `exp.Export` and deleting each key only after a successful export
 (at-least-once semantics). On export failure it enters a capped exponential
-backoff (500 ms → 30 s) rather than dropping records. When the backend asks
+backoff (500 ms → 30 s, ±20% jitter so that many pods do not retry in
+lockstep after an outage) rather than dropping records. When the backend asks
 for a delay (HTTP `Retry-After`, gRPC `RetryInfo`), the consumer waits at
-least that long, up to 5 minutes.
+least that long (up to 5 minutes, plus 0–20% jitter).
 
 A batch is dropped only when retrying can never succeed:
 

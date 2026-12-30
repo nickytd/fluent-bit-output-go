@@ -630,7 +630,7 @@ func TestConsumerDropsPermanentlyRejectedEntry(t *testing.T) {
 		t.Fatalf("got %d Export calls, want 3 (1 rejected + 2 exported)", len(calls))
 	}
 	// No backoff after a drop: the initial backoff is 500 ms.
-	if gap := calls[2].Sub(calls[0]); gap >= exportBackoffInitial {
+	if gap := calls[2].Sub(calls[0]); gap >= exportBackoffInitial*8/10 {
 		t.Fatalf("calls spread over %v, want no backoff after the drop", gap)
 	}
 }
@@ -658,10 +658,10 @@ func TestConsumerStopsDroppingWhenEverythingIsRejected(t *testing.T) {
 		t.Fatalf("got %d Export calls, want %d", len(calls), want)
 	}
 	kept := maxConsecutiveRejections // index of the first kept rejection
-	if gap := calls[kept+1].Sub(calls[kept]); gap < exportBackoffInitial {
-		t.Fatalf("retried the kept entry after %v, want a backoff of at least %v", gap, exportBackoffInitial)
+	if minBackoff := exportBackoffInitial * 8 / 10; calls[kept+1].Sub(calls[kept]) < minBackoff {
+		t.Fatalf("retried the kept entry after %v, want a backoff of at least %v", calls[kept+1].Sub(calls[kept]), minBackoff)
 	}
-	if gap := calls[kept-1].Sub(calls[0]); gap >= exportBackoffInitial {
+	if gap := calls[kept-1].Sub(calls[0]); gap >= exportBackoffInitial*8/10 {
 		t.Fatalf("drops before the limit took %v, want no backoff", gap)
 	}
 }
@@ -684,7 +684,7 @@ func TestConsumerRejectionStreakResetsOnSuccess(t *testing.T) {
 	if len(calls) != len(errs) {
 		t.Fatalf("got %d Export calls, want %d (every rejection dropped, none kept)", len(calls), len(errs))
 	}
-	if gap := calls[len(calls)-1].Sub(calls[0]); gap >= exportBackoffInitial {
+	if gap := calls[len(calls)-1].Sub(calls[0]); gap >= exportBackoffInitial*8/10 {
 		t.Fatalf("calls spread over %v, want no backoff", gap)
 	}
 }
@@ -708,22 +708,49 @@ func TestConsumerHonorsRetryDelay(t *testing.T) {
 }
 
 func TestRetrySleep(t *testing.T) {
+	const (
+		low  = 0.0   // smallest random value
+		mid  = 0.5   // no jitter on the backoff
+		high = 0.999 // close to the largest random value
+	)
 	tests := []struct {
 		name    string
 		backoff time.Duration
 		delay   time.Duration
+		r       float64
 		want    time.Duration
 	}{
-		{name: "no delay uses backoff", backoff: time.Second, want: time.Second},
-		{name: "shorter delay uses backoff", backoff: 2 * time.Second, delay: time.Second, want: 2 * time.Second},
-		{name: "longer delay wins", backoff: time.Second, delay: 10 * time.Second, want: 10 * time.Second},
-		{name: "delay is capped", backoff: time.Second, delay: time.Hour, want: maxRetryDelay},
+		{name: "backoff without jitter", backoff: time.Second, r: mid, want: time.Second},
+		{name: "backoff -20%", backoff: time.Second, r: low, want: 800 * time.Millisecond},
+		{name: "backoff almost +20%", backoff: time.Second, r: high, want: 1199600 * time.Microsecond},
+		{name: "shorter delay uses backoff", backoff: 2 * time.Second, delay: time.Second, r: mid, want: 2 * time.Second},
+		// The backend's delay is a floor: jitter only ever adds to it.
+		{name: "longer delay is never shortened", backoff: time.Second, delay: 10 * time.Second, r: low, want: 10 * time.Second},
+		{name: "longer delay gets up to +20%", backoff: time.Second, delay: 10 * time.Second, r: mid, want: 11 * time.Second},
+		{name: "delay is capped before jitter", backoff: time.Second, delay: time.Hour, r: low, want: maxRetryDelay},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := retrySleep(tt.backoff, tt.delay); got != tt.want {
+			if got := retrySleep(tt.backoff, tt.delay, tt.r); got != tt.want {
 				t.Fatalf("got %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestJitterSpreadsSleeps checks that the real random source keeps the
+// backoff within ±20% and does not produce the same value every time, so a
+// fleet of pods does not retry in lockstep.
+func TestJitterSpreadsSleeps(t *testing.T) {
+	seen := map[time.Duration]bool{}
+	for range 100 {
+		d := jitteredRetrySleep(10*time.Second, 0)
+		if d < 8*time.Second || d > 12*time.Second {
+			t.Fatalf("sleep %v outside 10s ±20%%", d)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 50 {
+		t.Fatalf("only %d distinct sleeps in 100 draws, want spread", len(seen))
 	}
 }
