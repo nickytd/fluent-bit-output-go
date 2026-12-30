@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -558,6 +559,111 @@ func TestReadBatchRespectsLimits(t *testing.T) {
 				if got := binary.BigEndian.Uint64(e.key); got != tt.wantSeqs[i] {
 					t.Fatalf("entry %d: got seq %d, want %d", i, got, tt.wantSeqs[i])
 				}
+			}
+		})
+	}
+}
+
+// scriptedExporter returns errs[i] from call i (nil once errs runs out) and
+// records when each call happened.
+type scriptedExporter struct {
+	mu    sync.Mutex
+	errs  []error
+	calls []time.Time
+}
+
+func (e *scriptedExporter) Export(context.Context, plog.Logs) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := len(e.calls)
+	e.calls = append(e.calls, time.Now())
+	if n < len(e.errs) {
+		return e.errs[n]
+	}
+	return nil
+}
+
+func (e *scriptedExporter) Shutdown(context.Context) error { return nil }
+
+func (e *scriptedExporter) callTimes() []time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.calls)
+}
+
+func enqueueBodies(t *testing.T, q *Queue, n int) {
+	t.Helper()
+	data, err := (&plog.ProtoMarshaler{}).MarshalLogs(newLogsWithBody("x"))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for range n {
+		if err := q.Enqueue(data); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+	}
+}
+
+func waitEmpty(t *testing.T, q *Queue, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		if bucketKeyCount(t, q.db) == 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("queue not empty after %v: %d keys", within, bucketKeyCount(t, q.db))
+}
+
+// TestConsumerDropsPermanentlyRejectedEntry verifies that an entry the
+// backend permanently rejects is deleted, the entries after it are still
+// exported, and the consumer does not back off (backoff starts at 500 ms).
+func TestConsumerDropsPermanentlyRejectedEntry(t *testing.T) {
+	exp := &scriptedExporter{errs: []error{&exporter.PermanentError{Err: errors.New("status 400")}}}
+	q := newTestQueue(t, exp)
+	enqueueBodies(t, q, 3)
+
+	waitEmpty(t, q, 300*time.Millisecond)
+	if n := len(exp.callTimes()); n != 3 {
+		t.Fatalf("got %d Export calls, want 3 (1 rejected + 2 exported)", n)
+	}
+}
+
+// TestConsumerHonorsRetryDelay verifies that the consumer waits at least the
+// delay that the backend asked for, even when it is longer than the backoff.
+func TestConsumerHonorsRetryDelay(t *testing.T) {
+	const delay = 1200 * time.Millisecond // longer than the 500 ms initial backoff
+	exp := &scriptedExporter{errs: []error{&exporter.RetryAfterError{Err: errors.New("status 429"), Delay: delay}}}
+	q := newTestQueue(t, exp)
+	enqueueBodies(t, q, 1)
+
+	waitEmpty(t, q, 5*time.Second)
+	calls := exp.callTimes()
+	if len(calls) != 2 {
+		t.Fatalf("got %d Export calls, want 2", len(calls))
+	}
+	if gap := calls[1].Sub(calls[0]); gap < delay {
+		t.Fatalf("retried after %v, want at least %v", gap, delay)
+	}
+}
+
+func TestRetrySleep(t *testing.T) {
+	tests := []struct {
+		name    string
+		backoff time.Duration
+		delay   time.Duration
+		want    time.Duration
+	}{
+		{name: "no delay uses backoff", backoff: time.Second, want: time.Second},
+		{name: "shorter delay uses backoff", backoff: 2 * time.Second, delay: time.Second, want: 2 * time.Second},
+		{name: "longer delay wins", backoff: time.Second, delay: 10 * time.Second, want: 10 * time.Second},
+		{name: "delay is capped", backoff: time.Second, delay: time.Hour, want: maxRetryDelay},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := retrySleep(tt.backoff, tt.delay); got != tt.want {
+				t.Fatalf("got %v, want %v", got, tt.want)
 			}
 		})
 	}

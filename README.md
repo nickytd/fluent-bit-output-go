@@ -123,7 +123,7 @@ Exported metrics (OTel instrument names; Prometheus applies its own
 | Metric | Type | Unit | Description |
 |--------|------|------|-------------|
 | `flbgoout.queue.enqueued` | counter | `{batch}` | Log batches written to the bbolt queue (label `instance`) |
-| `flbgoout.queue.exports` | counter | `{attempt}` | Queue drain attempts by outcome (labels `instance`, `status`) |
+| `flbgoout.queue.exports` | counter | `{attempt}` | Queue drain attempts by outcome (labels `instance`, `status` = `success`, `failure` (kept for retry), or `dropped`) |
 | `flbgoout.queue.depth` | gauge | `{batch}` | Un-drained log batches currently in the queue (label `instance`) |
 | `flbgoout.http.requests` | counter | `{request}` | OTLP/HTTP export requests by outcome (label `status`) |
 | `flbgoout.http.bytes_sent` | counter | `By` | Bytes sent in OTLP/HTTP request bodies |
@@ -153,8 +153,25 @@ file (`<queue_dir>/<id>.db`) under a monotonically-increasing uint64 key.
 A single background goroutine drains the queue in FIFO order, calling
 `exp.Export` and deleting each key only after a successful export
 (at-least-once semantics). On export failure it enters a capped exponential
-backoff (500 ms → 30 s) rather than dropping records. The exporter backend is
-one of: stdout JSON (debugging), OTLP/HTTP, or OTLP/gRPC.
+backoff (500 ms → 30 s) rather than dropping records. When the backend asks
+for a delay (HTTP `Retry-After`, gRPC `RetryInfo`), the consumer waits at
+least that long, up to 5 minutes.
+
+A batch is dropped only when retrying can never succeed:
+
+- the backend rejected that batch itself: HTTP `400` or `413`, or gRPC
+  `InvalidArgument`;
+- the stored payload cannot be decoded.
+
+Dropped batches are logged at ERROR level and counted as
+`flbgoout.queue.exports{status="dropped"}`. Every other error is retried,
+including authentication errors (`401`/`403`, `Unauthenticated`,
+`PermissionDenied`), unknown endpoints, and server faults. These affect every
+batch, so dropping on them would lose all data during a misconfiguration or
+an outage.
+
+The exporter backend is one of: stdout JSON (debugging), OTLP/HTTP, or
+OTLP/gRPC.
 
 ## Container image and Kubernetes deployment
 
@@ -175,7 +192,7 @@ Fluent Bit ships a native `opentelemetry` output plugin. This plugin fills gaps 
 |---|---|---|
 | **Persistent queue** | No — in-memory retry only, lost on crash | Yes — bbolt on disk, survives restarts |
 | **At-least-once delivery** | No | Yes — record deleted only after successful export |
-| **Export failure handling** | Drops after retry budget exhausted | Capped exponential backoff (500 ms → 30 s), never drops |
+| **Export failure handling** | Drops after retry budget exhausted | Capped exponential backoff (500 ms → 30 s), no retry budget; drops only batches the backend rejects as invalid (400/413, `InvalidArgument`) |
 | **Resource attribute promotion** | No | Yes — `resource_attributes` key routes fields to OTLP resource scope |
 | **OTel envelope group support** | Native (built-in processor awareness) | Yes — handles `opentelemetry_envelope` sentinel timestamps |
 | **Deployment** | Compiled into Fluent Bit | External `.so` loaded via `-e`, shipped as a container initContainer |
