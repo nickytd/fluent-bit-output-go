@@ -21,6 +21,9 @@ import (
 // Bounds for the export-failure backoff. On repeated Export errors the drain
 // loop would otherwise spin at full CPU because hasItems() stays true — one
 // key surviving the drain is enough to satisfy the wake condition immediately.
+// The backoff doubles from exportBackoffInitial up to exportBackoffMax, and
+// each sleep is jittered within [backoff/2, backoff) (see retrySleep), so no
+// backoff sleep exceeds exportBackoffMax.
 const (
 	exportBackoffInitial = 500 * time.Millisecond
 	exportBackoffMax     = 30 * time.Second
@@ -36,25 +39,33 @@ const maxConsecutiveRejections = 3
 
 // maxRetryDelay caps the delay that a backend can request (HTTP Retry-After,
 // gRPC RetryInfo), so a bad header cannot stall the queue for hours.
+// retrySleep adds up to delayJitterFraction on top of the capped value, so
+// the longest such sleep is maxRetryDelay * (1 + delayJitterFraction) = 6 min.
 const maxRetryDelay = 5 * time.Minute
 
-// jitterFraction spreads retry sleeps, so a fleet of pods that failed in the
-// same outage does not retry in lockstep when the backend comes back.
-const jitterFraction = 0.2
+// delayJitterFraction is the jitter added on top of a backend-requested delay.
+const delayJitterFraction = 0.2
 
 // retrySleep returns how long to wait before retrying a failed export, for a
-// random value r in [0, 1):
-//   - the current backoff, with ±jitterFraction jitter;
-//   - or, if longer, the delay that the backend asked for, capped at
-//     maxRetryDelay. The backend's delay is a minimum, so jitter only adds
-//     to it (0 to +jitterFraction).
+// random value r in [0, 1). Jitter spreads the retries of a fleet of pods
+// that failed in the same outage, so they do not hit the recovering backend
+// in lockstep.
+//   - The backoff uses "equal jitter": a sleep in [backoff/2, backoff). It
+//     never exceeds the backoff, and so never exceeds exportBackoffMax.
+//   - A delay that the backend asked for is a minimum (the OTLP spec says to
+//     wait at least that long). It is capped at maxRetryDelay, then gets 0 to
+//     +delayJitterFraction on top, so it is never shortened and pods that all
+//     hit the cap do not wake up together.
+//
+// The longer of the two wins.
 func retrySleep(backoff, requested time.Duration, r float64) time.Duration {
-	jittered := time.Duration(float64(backoff) * (1 - jitterFraction + 2*jitterFraction*r))
+	half := backoff / 2
+	jittered := half + time.Duration(float64(backoff-half)*r)
 	if requested <= 0 {
 		return jittered
 	}
 	floor := min(requested, maxRetryDelay)
-	return max(jittered, time.Duration(float64(floor)*(1+jitterFraction*r)))
+	return max(jittered, time.Duration(float64(floor)*(1+delayJitterFraction*r)))
 }
 
 // jitteredRetrySleep is retrySleep with a random r.
