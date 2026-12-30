@@ -25,6 +25,14 @@ const (
 	exportBackoffMax     = 30 * time.Second
 )
 
+// maxConsecutiveRejections is the circuit breaker for permanent rejections.
+// A backend that rejects this many entries in a row, with no success in
+// between, is more likely misconfigured (or behind a proxy that rejects
+// everything) than receiving that many bad batches. The consumer then stops
+// dropping: it keeps the rejected entry and backs off until an export
+// succeeds. This caps what a misconfiguration can drop at this many entries.
+const maxConsecutiveRejections = 3
+
 // maxRetryDelay caps the delay that a backend can request (HTTP Retry-After,
 // gRPC RetryInfo), so a bad header cannot stall the queue for hours.
 const maxRetryDelay = 5 * time.Minute
@@ -171,11 +179,21 @@ func (q *Queue) exportBatch(
 				return res
 			}
 			if exporter.IsPermanent(err) {
-				logger.Error("consumer: backend permanently rejected payload, dropping it",
-					"err", err, "log_records", logs.LogRecordCount())
-				q.countExport(ctx, q.attrDropped)
-				res.keys = append(res.keys, e.key)
-				continue
+				if q.rejectStreak < maxConsecutiveRejections {
+					q.rejectStreak++
+					logger.Error("consumer: backend permanently rejected payload, dropping it",
+						"err", err, "log_records", logs.LogRecordCount())
+					q.countExport(ctx, q.attrDropped)
+					res.keys = append(res.keys, e.key)
+					continue
+				}
+				// Circuit breaker: keep the entry and back off like any
+				// retryable failure until an export succeeds.
+				logger.Error("consumer: backend rejected every recent payload and looks misconfigured; keeping payloads until an export succeeds",
+					"err", err, "rejected_in_a_row", q.rejectStreak)
+				q.countExport(ctx, q.attrFailure)
+				res.failed = true
+				return res
 			}
 			logger.Error("consumer: export error, preserving payload for retry", "err", err)
 			q.countExport(ctx, q.attrFailure)
@@ -187,6 +205,7 @@ func (q *Queue) exportBatch(
 			return res
 		}
 		q.countExport(ctx, q.attrSuccess)
+		q.rejectStreak = 0
 		res.keys = append(res.keys, e.key)
 	}
 	return res
