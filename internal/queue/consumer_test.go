@@ -630,7 +630,7 @@ func TestConsumerDropsPermanentlyRejectedEntry(t *testing.T) {
 		t.Fatalf("got %d Export calls, want 3 (1 rejected + 2 exported)", len(calls))
 	}
 	// No backoff after a drop: the initial backoff is 500 ms.
-	if gap := calls[2].Sub(calls[0]); gap >= exportBackoffInitial*8/10 {
+	if gap := calls[2].Sub(calls[0]); gap >= exportBackoffInitial/2 {
 		t.Fatalf("calls spread over %v, want no backoff after the drop", gap)
 	}
 }
@@ -658,10 +658,10 @@ func TestConsumerStopsDroppingWhenEverythingIsRejected(t *testing.T) {
 		t.Fatalf("got %d Export calls, want %d", len(calls), want)
 	}
 	kept := maxConsecutiveRejections // index of the first kept rejection
-	if minBackoff := exportBackoffInitial * 8 / 10; calls[kept+1].Sub(calls[kept]) < minBackoff {
+	if minBackoff := exportBackoffInitial / 2; calls[kept+1].Sub(calls[kept]) < minBackoff {
 		t.Fatalf("retried the kept entry after %v, want a backoff of at least %v", calls[kept+1].Sub(calls[kept]), minBackoff)
 	}
-	if gap := calls[kept-1].Sub(calls[0]); gap >= exportBackoffInitial*8/10 {
+	if gap := calls[kept-1].Sub(calls[0]); gap >= exportBackoffInitial/2 {
 		t.Fatalf("drops before the limit took %v, want no backoff", gap)
 	}
 }
@@ -684,7 +684,7 @@ func TestConsumerRejectionStreakResetsOnSuccess(t *testing.T) {
 	if len(calls) != len(errs) {
 		t.Fatalf("got %d Export calls, want %d (every rejection dropped, none kept)", len(calls), len(errs))
 	}
-	if gap := calls[len(calls)-1].Sub(calls[0]); gap >= exportBackoffInitial*8/10 {
+	if gap := calls[len(calls)-1].Sub(calls[0]); gap >= exportBackoffInitial/2 {
 		t.Fatalf("calls spread over %v, want no backoff", gap)
 	}
 }
@@ -710,7 +710,7 @@ func TestConsumerHonorsRetryDelay(t *testing.T) {
 func TestRetrySleep(t *testing.T) {
 	const (
 		low  = 0.0   // smallest random value
-		mid  = 0.5   // no jitter on the backoff
+		mid  = 0.5   // middle of the range
 		high = 0.999 // close to the largest random value
 	)
 	tests := []struct {
@@ -720,18 +720,26 @@ func TestRetrySleep(t *testing.T) {
 		r       float64
 		want    time.Duration
 	}{
-		{name: "backoff without jitter", backoff: time.Second, r: mid, want: time.Second},
-		{name: "backoff -20%", backoff: time.Second, r: low, want: 800 * time.Millisecond},
-		{name: "backoff almost +20%", backoff: time.Second, r: high, want: 1199600 * time.Microsecond},
-		{name: "shorter delay uses backoff", backoff: 2 * time.Second, delay: time.Second, r: mid, want: 2 * time.Second},
-		// The backend's delay is a floor: jitter only ever adds to it.
+		// Equal jitter: [backoff/2, backoff).
+		{name: "backoff lowest is half", backoff: time.Second, r: low, want: 500 * time.Millisecond},
+		{name: "backoff middle", backoff: time.Second, r: mid, want: 750 * time.Millisecond},
+		{name: "backoff highest stays below backoff", backoff: time.Second, r: high, want: 999500 * time.Microsecond},
+		{name: "backoff at the cap never exceeds it", backoff: exportBackoffMax, r: high, want: exportBackoffMax - 15*time.Millisecond},
+		{name: "shorter delay uses backoff", backoff: 2 * time.Second, delay: time.Second, r: mid, want: 1500 * time.Millisecond},
+		// The backend's delay is a floor: jitter on the backoff must not fall
+		// below it, and jitter on the delay only ever adds to it.
+		{name: "delay just below backoff is still a floor", backoff: 2 * time.Second, delay: 1900 * time.Millisecond, r: low, want: 1900 * time.Millisecond},
 		{name: "longer delay is never shortened", backoff: time.Second, delay: 10 * time.Second, r: low, want: 10 * time.Second},
 		{name: "longer delay gets up to +20%", backoff: time.Second, delay: 10 * time.Second, r: mid, want: 11 * time.Second},
-		{name: "delay is capped before jitter", backoff: time.Second, delay: time.Hour, r: low, want: maxRetryDelay},
+		// Cap first, then jitter: with r=mid, jitter-then-cap would give 5m.
+		{name: "delay is capped before jitter", backoff: time.Second, delay: time.Hour, r: mid, want: maxRetryDelay * 11 / 10},
+		{name: "capped delay without jitter", backoff: time.Second, delay: time.Hour, r: low, want: maxRetryDelay},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := retrySleep(tt.backoff, tt.delay, tt.r); got != tt.want {
+			got := retrySleep(tt.backoff, tt.delay, tt.r)
+			// float64 -> Duration truncates, so allow 1 µs.
+			if diff := got - tt.want; diff < -time.Microsecond || diff > time.Microsecond {
 				t.Fatalf("got %v, want %v", got, tt.want)
 			}
 		})
@@ -739,14 +747,14 @@ func TestRetrySleep(t *testing.T) {
 }
 
 // TestJitterSpreadsSleeps checks that the real random source keeps the
-// backoff within ±20% and does not produce the same value every time, so a
-// fleet of pods does not retry in lockstep.
+// backoff within [backoff/2, backoff) and does not produce the same value
+// every time, so a fleet of pods does not retry in lockstep.
 func TestJitterSpreadsSleeps(t *testing.T) {
 	seen := map[time.Duration]bool{}
 	for range 100 {
 		d := jitteredRetrySleep(10*time.Second, 0)
-		if d < 8*time.Second || d > 12*time.Second {
-			t.Fatalf("sleep %v outside 10s ±20%%", d)
+		if d < 5*time.Second || d >= 10*time.Second {
+			t.Fatalf("sleep %v outside [5s, 10s)", d)
 		}
 		seen[d] = true
 	}
