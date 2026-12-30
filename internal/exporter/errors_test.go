@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,33 +51,62 @@ func TestIsPermanentAndRetryDelay(t *testing.T) {
 	}
 }
 
+// otlpStatusBody is a google.rpc.Status body, as the OTLP collector sends it.
+func otlpStatusBody(t *testing.T, msg string) []byte {
+	t.Helper()
+	body, err := proto.Marshal(&spb.Status{Code: int32(codes.InvalidArgument), Message: msg})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return body
+}
+
 func TestHTTPExporterClassifiesStatus(t *testing.T) {
+	const protoCT = "application/x-protobuf"
 	tests := []struct {
+		name          string
 		status        int
-		header        string
+		contentType   string
+		body          []byte
+		retryAfter    string
 		wantPermanent bool
 		wantDelay     time.Duration
+		wantInErr     string
 	}{
-		{status: http.StatusBadRequest, wantPermanent: true},
-		{status: http.StatusRequestEntityTooLarge, wantPermanent: true},
+		// A 400 is a payload rejection only when it carries an OTLP
+		// google.rpc.Status body. Any other 400 (an nginx HTML page for plain
+		// HTTP on an HTTPS port, a WAF, a gateway) hits every batch, so it is
+		// retried.
+		{name: "400 with OTLP status", status: 400, contentType: protoCT, body: otlpStatusBody(t, "bad timestamp"), wantPermanent: true, wantInErr: "bad timestamp"},
+		{name: "400 html from proxy", status: 400, contentType: "text/html", body: []byte("<html>The plain HTTP request was sent to HTTPS port</html>"), wantInErr: "plain HTTP request"},
+		{name: "400 without body", status: 400},
+		{name: "400 garbage with protobuf type", status: 400, contentType: protoCT, body: []byte{0xff, 0xff, 0xff}},
+		// 413 depends on the size of this batch, whoever sends it.
+		{name: "413 from collector", status: 413, contentType: protoCT, body: otlpStatusBody(t, "too large"), wantPermanent: true, wantInErr: "too large"},
+		{name: "413 html from proxy", status: 413, contentType: "text/html", body: []byte("<html>413 Request Entity Too Large</html>"), wantPermanent: true, wantInErr: "Request Entity Too Large"},
 		// Auth and server/config errors affect every batch, so they are
 		// retried, never dropped.
-		{status: http.StatusUnauthorized},
-		{status: http.StatusForbidden},
-		{status: http.StatusNotFound},
-		{status: http.StatusInternalServerError},
-		{status: http.StatusServiceUnavailable},
-		{status: http.StatusTooManyRequests, header: "7", wantDelay: 7 * time.Second},
-		{status: http.StatusServiceUnavailable, header: "2", wantDelay: 2 * time.Second},
-		{status: http.StatusTooManyRequests, header: "not-a-delay"},
+		{name: "401", status: 401},
+		{name: "403", status: 403},
+		{name: "404", status: 404},
+		{name: "500", status: 500, contentType: "application/json", body: []byte(`{"message":"boom"}`), wantInErr: "boom"},
+		{name: "503", status: 503},
+		{name: "429 retry-after seconds", status: 429, retryAfter: "7", wantDelay: 7 * time.Second},
+		{name: "503 retry-after seconds", status: 503, retryAfter: "2", wantDelay: 2 * time.Second},
+		{name: "429 retry-after garbage", status: 429, retryAfter: "not-a-delay"},
+		{name: "429 retry-after huge is capped", status: 429, retryAfter: "99999999999", wantDelay: maxRetryAfter},
 	}
 	for _, tt := range tests {
-		t.Run(fmt.Sprintf("%d %s", tt.status, tt.header), func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				if tt.header != "" {
-					w.Header().Set("Retry-After", tt.header)
+				if tt.retryAfter != "" {
+					w.Header().Set("Retry-After", tt.retryAfter)
+				}
+				if tt.contentType != "" {
+					w.Header().Set("Content-Type", tt.contentType)
 				}
 				w.WriteHeader(tt.status)
+				_, _ = w.Write(tt.body)
 			}))
 			defer srv.Close()
 
@@ -88,6 +118,9 @@ func TestHTTPExporterClassifiesStatus(t *testing.T) {
 			if got := IsPermanent(err); got != tt.wantPermanent {
 				t.Fatalf("IsPermanent = %v, want %v (err: %v)", got, tt.wantPermanent, err)
 			}
+			if tt.wantInErr != "" && !strings.Contains(err.Error(), tt.wantInErr) {
+				t.Fatalf("error %q does not contain %q", err, tt.wantInErr)
+			}
 			d, ok := RetryDelay(err)
 			if tt.wantDelay == 0 && ok {
 				t.Fatalf("unexpected retry delay %v", d)
@@ -96,6 +129,39 @@ func TestHTTPExporterClassifiesStatus(t *testing.T) {
 				t.Fatalf("RetryDelay = %v %v, want %v", d, ok, tt.wantDelay)
 			}
 		})
+	}
+}
+
+// TestHTTPExporterReusesConnectionAfterError checks that error bodies are
+// drained, so a retry reuses the keep-alive connection instead of paying a
+// new TCP/TLS handshake against a struggling backend.
+func TestHTTPExporterReusesConnectionAfterError(t *testing.T) {
+	var mu sync.Mutex
+	newConns := 0
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(strings.Repeat("overloaded ", 1000)))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			mu.Lock()
+			newConns++
+			mu.Unlock()
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	exp := NewHTTP(srv.URL, 5*time.Second, nil, noop.NewMeterProvider(), nil, slog.New(slog.DiscardHandler))
+	for range 3 {
+		if err := exp.Export(context.Background(), oneLog()); err == nil {
+			t.Fatal("want an error")
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if newConns != 1 {
+		t.Fatalf("got %d connections for 3 requests, want 1 (body not drained)", newConns)
 	}
 }
 
@@ -112,28 +178,6 @@ func TestHTTPExporterRetryAfterDate(t *testing.T) {
 	// http.TimeFormat has 1 s resolution.
 	if !ok || d < 85*time.Second || d > 91*time.Second {
 		t.Fatalf("RetryDelay = %v %v, want about 90s", d, ok)
-	}
-}
-
-// TestHTTPExporterPermanentErrorMessage checks that the message from the
-// google.rpc.Status response body ends up in the error, because the batch is
-// dropped and the reason is all that is left.
-func TestHTTPExporterPermanentErrorMessage(t *testing.T) {
-	body, err := proto.Marshal(&spb.Status{Code: int32(codes.InvalidArgument), Message: "log record too large"})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/x-protobuf")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write(body)
-	}))
-	defer srv.Close()
-
-	exp := NewHTTP(srv.URL, 5*time.Second, nil, noop.NewMeterProvider(), nil, slog.New(slog.DiscardHandler))
-	err = exp.Export(context.Background(), oneLog())
-	if !IsPermanent(err) || !strings.Contains(err.Error(), "log record too large") {
-		t.Fatalf("got %v, want a permanent error with the server message", err)
 	}
 }
 
@@ -183,6 +227,9 @@ func TestGRPCExporterClassifiesStatus(t *testing.T) {
 		{name: "internal", err: status.Error(codes.Internal, "bug")},
 		{name: "unavailable", err: status.Error(codes.Unavailable, "down")},
 		{name: "resource exhausted without retry info", err: status.Error(codes.ResourceExhausted, "full")},
+		// The gRPC counterpart of HTTP 413: this batch exceeds the server's
+		// receive limit, so retrying cannot help.
+		{name: "message larger than max", err: status.Error(codes.ResourceExhausted, "grpc: received message larger than max (5242880 vs. 4194304)"), wantPermanent: true},
 		{name: "unavailable with retry info", err: withRetryInfo(t, codes.Unavailable, 4*time.Second), wantDelay: 4 * time.Second},
 		{name: "resource exhausted with retry info", err: withRetryInfo(t, codes.ResourceExhausted, time.Second), wantDelay: time.Second},
 	}

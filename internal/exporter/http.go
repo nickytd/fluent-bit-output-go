@@ -133,22 +133,33 @@ func (e *httpExporter) Shutdown(_ context.Context) error {
 	return nil
 }
 
-// httpStatusError builds the error for a non-2xx response.
-//   - 400 and 413 reject this batch: retrying cannot help, so the error is
-//     permanent. The message from the google.rpc.Status body is included,
-//     because the batch is dropped and the reason is all that is left.
+// httpStatusError builds the error for a non-2xx response. It reads (and so
+// drains) the response body, which lets the connection be reused for the
+// retry.
+//   - 413 rejects this batch because of its size: retrying cannot help, so
+//     the error is permanent, whoever sends it (collector or proxy).
+//   - 400 is permanent only when it carries an OTLP google.rpc.Status body,
+//     which is how the collector rejects a payload. Any other 400 (an nginx
+//     page for plain HTTP on an HTTPS port, a WAF, a gateway) comes from
+//     misconfiguration and hits every batch, so it is retried.
 //   - Every other status is retryable. The OTLP spec calls most other 4xx/5xx
 //     codes non-retryable, but they mean a wrong endpoint, bad credentials,
 //     or a server fault, which affect every batch. Dropping on them would
 //     drop all data during a misconfiguration or an outage.
 //   - A Retry-After header (seconds or an HTTP date) sets the retry delay.
+//
+// The error includes the server's message, because for a dropped batch the
+// reason is all that is left.
 func httpStatusError(resp *http.Response) error {
+	msg, isOTLPStatus := responseMessage(resp)
 	err := fmt.Errorf("otlp http: status %d", resp.StatusCode)
-	switch resp.StatusCode {
-	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
-		if msg := statusMessage(resp.Body); msg != "" {
-			err = fmt.Errorf("otlp http: status %d: %s", resp.StatusCode, msg)
-		}
+	if msg != "" {
+		err = fmt.Errorf("otlp http: status %d: %s", resp.StatusCode, msg)
+	}
+	switch {
+	case resp.StatusCode == http.StatusRequestEntityTooLarge:
+		return &PermanentError{Err: err}
+	case resp.StatusCode == http.StatusBadRequest && isOTLPStatus:
 		return &PermanentError{Err: err}
 	}
 	if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
@@ -157,19 +168,41 @@ func httpStatusError(resp *http.Response) error {
 	return err
 }
 
-// statusMessage returns the message of a google.rpc.Status response body, or
-// "" if the body is not one.
-func statusMessage(body io.Reader) string {
-	data, err := io.ReadAll(io.LimitReader(body, maxHTTPResponseReadBytes))
+// maxErrorBodySnippet caps how much of a non-OTLP error body goes into an
+// error message.
+const maxErrorBodySnippet = 256
+
+// responseMessage reads the error response body and returns a message for
+// the error, and whether the body is an OTLP google.rpc.Status. Any rest of
+// the body beyond the read limit is discarded so the connection can be
+// reused.
+func responseMessage(resp *http.Response) (string, bool) {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponseReadBytes))
+	_, _ = io.Copy(io.Discard, resp.Body)
 	if err != nil || len(data) == 0 {
-		return ""
+		return "", false
 	}
-	var st spb.Status
-	if err := proto.Unmarshal(data, &st); err != nil {
-		return ""
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "application/x-protobuf") {
+		var st spb.Status
+		if err := proto.Unmarshal(data, &st); err == nil && st.GetMessage() != "" {
+			return st.GetMessage(), true
+		}
+		return "", false
 	}
-	return st.GetMessage()
+	return bodySnippet(data), false
 }
+
+// bodySnippet returns the start of a text body on one line, for logging.
+func bodySnippet(data []byte) string {
+	if len(data) > maxErrorBodySnippet {
+		data = data[:maxErrorBodySnippet]
+	}
+	return strings.Join(strings.Fields(strings.ToValidUTF8(string(data), "?")), " ")
+}
+
+// maxRetryAfter caps a parsed Retry-After value. The consumer applies its own
+// lower cap; this one only keeps the conversion from overflowing.
+const maxRetryAfter = 24 * time.Hour
 
 // parseRetryAfter parses a Retry-After value: delay seconds or an HTTP date.
 func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
@@ -180,10 +213,10 @@ func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
 		if secs < 0 {
 			return 0, false
 		}
-		return time.Duration(secs) * time.Second, true
+		return time.Duration(min(secs, int(maxRetryAfter/time.Second))) * time.Second, true
 	}
 	if when, err := http.ParseTime(v); err == nil {
-		return max(when.Sub(now), 0), true
+		return min(max(when.Sub(now), 0), maxRetryAfter), true
 	}
 	return 0, false
 }
