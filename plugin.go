@@ -25,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 
 	"github.com/nickytd/fluent-bit-output-go/internal/convert"
+	"github.com/nickytd/fluent-bit-output-go/internal/decode"
 	"github.com/nickytd/fluent-bit-output-go/internal/exporter"
 	"github.com/nickytd/fluent-bit-output-go/internal/flblog"
 	"github.com/nickytd/fluent-bit-output-go/internal/queue"
@@ -51,6 +52,12 @@ var telemetrySrv *telemetry.Server
 // persistent MeterProvider so its value accumulates across reloads instead of
 // resetting. Guarded nil in case the provider is disabled (bind failure).
 var reloadCounter metric.Int64Counter
+
+// decodeMetrics counts records and chunks that FlushCtx could not decode. Like
+// reloadCounter, it is created once against the persistent MeterProvider and
+// shared by all instances (the "instance" label tells them apart). nil is
+// valid and records nothing.
+var decodeMetrics *decode.Metrics
 
 type pluginInstance struct {
 	id                 string
@@ -163,6 +170,7 @@ func FLBPluginRegister(def unsafe.Pointer) int {
 		// Create the reload counter against the now-persistent provider. This is
 		// the first load, so the counter starts at 0 and is not incremented here.
 		reloadCounter = newReloadCounter(telemetrySrv.MeterProvider())
+		decodeMetrics = decode.NewMetrics(telemetrySrv.MeterProvider())
 	} else {
 		// Hot-reload: keep the existing server. The listener is never rebound,
 		// so a changed FLB_GO_OUT_METRICS_ADDR has no effect until process restart.
@@ -284,18 +292,12 @@ func FLBPluginInit(plugin unsafe.Pointer) int {
 //export FLBPluginFlushCtx
 func FLBPluginFlushCtx(ctx, data unsafe.Pointer, length C.int, tag *C.char) int {
 	inst := output.FLBPluginGetContext(ctx).(*pluginInstance)
-	dec := output.NewDecoder(data, int(length))
-
-	var records []convert.DecodedRecord
-	for {
-		ret, ts, record := output.GetRecord(dec)
-		if ret != 0 {
-			break
-		}
-		records = append(records, convert.DecodedRecord{Timestamp: ts, Record: record})
+	res := decode.Chunk(C.GoBytes(data, length))
+	if res.SkippedTotal() > 0 || res.UndecodedBytes > 0 {
+		inst.reportDecodeDrops(res, C.GoString(tag))
 	}
 
-	logs := convert.ProcessRecords(records, inst.resourceAttributes)
+	logs := convert.ProcessRecords(res.Records, inst.resourceAttributes)
 
 	// Possible when a flush contains only envelope markers with no log records.
 	if logs.ResourceLogs().Len() == 0 {
@@ -357,6 +359,22 @@ func newReloadCounter(mp metric.MeterProvider) metric.Int64Counter {
 		return nil
 	}
 	return c
+}
+
+// reportDecodeDrops logs and counts the records that one flush could not
+// decode. It logs at most twice per flush, not once per record, so a bad chunk
+// cannot flood the log. The good records are still exported: retrying the
+// chunk cannot help, because the same bytes would fail the same way.
+func (inst *pluginInstance) reportDecodeDrops(res decode.Result, tag string) {
+	if res.SkippedTotal() > 0 {
+		attrs := append([]slog.Attr{slog.String("tag", tag)}, res.LogAttrs()...)
+		inst.logger.LogAttrs(context.Background(), slog.LevelError, "dropped malformed records", attrs...)
+	}
+	if res.UndecodedBytes > 0 {
+		inst.logger.Error("chunk is corrupt or truncated, dropped the rest of it",
+			"tag", tag, "undecoded_bytes", res.UndecodedBytes, "err", res.Err)
+	}
+	decodeMetrics.Record(context.Background(), inst.id, res)
 }
 
 // validInstanceID matches ids that are safe to embed in a filename, a metric
