@@ -14,10 +14,13 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	grpcotel "google.golang.org/grpc/stats/opentelemetry"
+	"google.golang.org/grpc/status"
 )
 
 type grpcExporter struct {
@@ -65,7 +68,7 @@ func (e *grpcExporter) Export(ctx context.Context, logs plog.Logs) error {
 	req := plogotlp.NewExportRequestFromLogs(logs)
 	resp, err := e.client.Export(ctx, req)
 	if err != nil {
-		return fmt.Errorf("grpc export: %w", err)
+		return grpcStatusError(err)
 	}
 	ps := resp.PartialSuccess()
 	if ps.RejectedLogRecords() != 0 || ps.ErrorMessage() != "" {
@@ -78,6 +81,31 @@ func (e *grpcExporter) Export(ctx context.Context, logs plog.Logs) error {
 		)
 	}
 	return nil
+}
+
+// grpcStatusError classifies an Export error.
+//   - InvalidArgument rejects this batch: retrying cannot help, so the error
+//     is permanent.
+//   - Every other code is retryable. The OTLP spec calls several other codes
+//     non-retryable (Unauthenticated, PermissionDenied, Unimplemented,
+//     Internal, ...), but they affect every batch, so dropping on them would
+//     drop all data during a misconfiguration or an outage.
+//   - A RetryInfo detail sets the retry delay.
+func grpcStatusError(err error) error {
+	wrapped := fmt.Errorf("grpc export: %w", err)
+	st, ok := status.FromError(err)
+	if !ok {
+		return wrapped
+	}
+	if st.Code() == codes.InvalidArgument {
+		return &PermanentError{Err: wrapped}
+	}
+	for _, d := range st.Details() {
+		if ri, ok := d.(*errdetails.RetryInfo); ok && ri.GetRetryDelay() != nil {
+			return &RetryAfterError{Err: wrapped, Delay: max(ri.GetRetryDelay().AsDuration(), 0)}
+		}
+	}
+	return wrapped
 }
 
 func (e *grpcExporter) Shutdown(_ context.Context) error {
