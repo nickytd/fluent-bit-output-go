@@ -141,7 +141,7 @@ Exported metrics (OTel instrument names; Prometheus applies its own
 | Metric | Type | Unit | Description |
 |--------|------|------|-------------|
 | `flbgoout.queue.enqueued` | counter | `{batch}` | Log batches written to the bbolt queue (label `instance`) |
-| `flbgoout.queue.exports` | counter | `{attempt}` | Queue drain attempts by outcome (labels `instance`, `status` = `success`, `failure` (kept for retry), or `dropped`) |
+| `flbgoout.queue.exports` | counter | `{entry}` | Queue entries by export outcome (labels `instance`, `status` = `success`, `failure` (kept for retry), or `dropped`). Entries in one request count individually. |
 | `flbgoout.queue.depth` | gauge | `{batch}` | Un-drained log batches currently in the queue (label `instance`) |
 | `flbgoout.http.requests` | counter | `{request}` | OTLP/HTTP export requests by outcome (label `status`) |
 | `flbgoout.http.bytes_sent` | counter | `By` | Bytes sent in OTLP/HTTP request bodies, as on the wire (compressed when `compression: gzip`) |
@@ -172,7 +172,11 @@ file (`<queue_dir>/<id>.db`) under a monotonically-increasing uint64 key.
 
 A single background goroutine drains the queue in FIFO order, calling
 `exp.Export` and deleting each key only after a successful export
-(at-least-once semantics). On export failure it enters a capped exponential
+(at-least-once semantics). It reads up to 100 entries (3 MiB) at a time and
+sends them as one request, which makes catching up on a backlog much faster
+(for example 500 entries at 5 ms round trip: 5 requests instead of 500). If
+the backend rejects such a request permanently, the consumer splits it in
+halves until it finds the rejected entry, and delivers the others. On export failure it enters a capped exponential
 backoff (500 ms → 30 s) rather than dropping records. Each sleep is
 jittered between half the backoff and the full backoff ("equal jitter"), so
 many pods do not retry in lockstep after an outage. When the backend asks for

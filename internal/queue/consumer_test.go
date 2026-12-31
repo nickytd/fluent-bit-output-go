@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -353,7 +354,7 @@ func waitBlocked(t *testing.T, exp *blockingExporter) {
 // mid-drain therefore replays at most one batch.
 func TestConsumerDeletesPerBatch(t *testing.T) {
 	const total = 2*batchMaxEntries + 50
-	exp := newBlockingExporter(batchMaxEntries)
+	exp := newBlockingExporter(1) // the first batch is one coalesced request
 
 	// Write the whole backlog in one txn, then wake the consumer, so the
 	// drain starts with every entry already present.
@@ -379,8 +380,8 @@ func TestConsumerDeletesPerBatch(t *testing.T) {
 	q.cond.Signal()
 	q.mu.Unlock()
 
-	// The first batch exports, then the first entry of the second batch
-	// blocks. By then the first batch must already be deleted.
+	// The first batch exports as one request, then the second batch blocks.
+	// By then the first batch must already be deleted.
 	waitBlocked(t, exp)
 	if n := bucketKeyCount(t, q.db); n != total-batchMaxEntries {
 		t.Fatalf("expected %d keys after first batch, got %d", total-batchMaxEntries, n)
@@ -616,76 +617,253 @@ func waitEmpty(t *testing.T, q *Queue, within time.Duration) {
 	t.Fatalf("queue not empty after %v: %d keys", within, bucketKeyCount(t, q.db))
 }
 
-// TestConsumerDropsPermanentlyRejectedEntry verifies that an entry the
-// backend permanently rejects is deleted, the entries after it are still
-// exported, and the consumer does not back off (backoff starts at 500 ms).
-func TestConsumerDropsPermanentlyRejectedEntry(t *testing.T) {
-	exp := &scriptedExporter{errs: []error{&exporter.PermanentError{Err: errors.New("status 400")}}}
+// contentExporter rejects, with a PermanentError, any request that contains
+// a record whose body starts with "bad" (unless acceptAll is set), and
+// records the bodies of every request it accepts. Rejecting by content keeps
+// the tests independent of how a coalesced request is split.
+type contentExporter struct {
+	mu        sync.Mutex
+	acceptAll bool
+	accepted  [][]string // bodies per accepted request
+	calls     []time.Time
+}
+
+func (e *contentExporter) Export(_ context.Context, logs plog.Logs) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.calls = append(e.calls, time.Now())
+	bodies := logBodies(logs)
+	if !e.acceptAll {
+		for _, b := range bodies {
+			if strings.HasPrefix(b, "bad") {
+				return &exporter.PermanentError{Err: errors.New("status 400: bad record")}
+			}
+		}
+	}
+	e.accepted = append(e.accepted, bodies)
+	return nil
+}
+
+func (e *contentExporter) Shutdown(context.Context) error { return nil }
+
+func (e *contentExporter) setAcceptAll() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.acceptAll = true
+}
+
+// delivered returns every accepted body, in order.
+func (e *contentExporter) delivered() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []string
+	for _, r := range e.accepted {
+		out = append(out, r...)
+	}
+	return out
+}
+
+func (e *contentExporter) requests() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.accepted)
+}
+
+func (e *contentExporter) callTimes() []time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.calls)
+}
+
+func logBodies(logs plog.Logs) []string {
+	var out []string
+	for i := range logs.ResourceLogs().Len() {
+		sls := logs.ResourceLogs().At(i).ScopeLogs()
+		for j := range sls.Len() {
+			lrs := sls.At(j).LogRecords()
+			for k := range lrs.Len() {
+				out = append(out, lrs.At(k).Body().Str())
+			}
+		}
+	}
+	return out
+}
+
+// putEntries writes payloads into the bucket in one txn, then wakes the
+// consumer, so the first drain sees all of them (Enqueue would wake the
+// consumer after the first entry).
+func putEntries(t *testing.T, q *Queue, payloads ...[]byte) {
+	t.Helper()
+	if err := q.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketName)
+		for _, p := range payloads {
+			var key [8]byte
+			binary.BigEndian.PutUint64(key[:], q.writeSeq.Add(1))
+			if err := b.Put(key[:], p); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	q.mu.Lock()
+	q.cond.Signal()
+	q.mu.Unlock()
+}
+
+func bodyPayloads(t *testing.T, bodies ...string) [][]byte {
+	t.Helper()
+	out := make([][]byte, 0, len(bodies))
+	for _, b := range bodies {
+		data, err := (&plog.ProtoMarshaler{}).MarshalLogs(newLogsWithBody(b))
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		out = append(out, data)
+	}
+	return out
+}
+
+// TestConsumerCoalescesBatchIntoOneRequest verifies that the entries of one
+// drain batch are sent in a single Export call, in order.
+func TestConsumerCoalescesBatchIntoOneRequest(t *testing.T) {
+	exp := &contentExporter{}
 	q := newTestQueue(t, exp)
-	enqueueBodies(t, q, 3)
+	bodies := []string{"r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"}
+	putEntries(t, q, bodyPayloads(t, bodies...)...)
 
 	waitEmpty(t, q, 5*time.Second)
-	calls := exp.callTimes()
-	if len(calls) != 3 {
-		t.Fatalf("got %d Export calls, want 3 (1 rejected + 2 exported)", len(calls))
+	if n := exp.requests(); n != 1 {
+		t.Fatalf("got %d requests, want 1 for one batch", n)
 	}
-	// No backoff after a drop: the initial backoff is 500 ms.
-	if gap := calls[2].Sub(calls[0]); gap >= exportBackoffInitial/2 {
+	if got := exp.delivered(); !slices.Equal(got, bodies) {
+		t.Fatalf("delivered %v, want %v", got, bodies)
+	}
+}
+
+// TestConsumerDropsPermanentlyRejectedEntry verifies that when the backend
+// rejects a coalesced request, the consumer splits it, drops only the
+// rejected entry, delivers the others in order, and does not back off.
+func TestConsumerDropsPermanentlyRejectedEntry(t *testing.T) {
+	exp := &contentExporter{}
+	var logBuf syncBuffer
+	q := newTestQueueWithLogger(t, exp, slog.New(slog.NewTextHandler(&logBuf, nil)))
+	putEntries(t, q, bodyPayloads(t, "g1", "g2", "bad", "g3", "g4")...)
+
+	waitEmpty(t, q, 5*time.Second)
+	if got, want := exp.delivered(), []string{"g1", "g2", "g3", "g4"}; !slices.Equal(got, want) {
+		t.Fatalf("delivered %v, want %v", got, want)
+	}
+	// Splits are visible in the log.
+	if !strings.Contains(logBuf.String(), "splitting") {
+		t.Fatalf("no split log line:\n%s", logBuf.String())
+	}
+	calls := exp.callTimes()
+	if gap := calls[len(calls)-1].Sub(calls[0]); gap >= exportBackoffInitial/2 {
 		t.Fatalf("calls spread over %v, want no backoff after the drop", gap)
 	}
 }
 
 // TestConsumerStopsDroppingWhenEverythingIsRejected verifies the circuit
-// breaker: after maxConsecutiveRejections drops in a row, the backend looks
-// misconfigured, so the consumer keeps the next rejected entry and backs off
-// instead of deleting the whole backlog. The first success resets it.
+// breaker with splitting: when the backend rejects everything, only
+// maxConsecutiveRejections single entries are dropped. The rest are kept,
+// with backoff, until the backend accepts again; then they are delivered.
 func TestConsumerStopsDroppingWhenEverythingIsRejected(t *testing.T) {
-	perm := &exporter.PermanentError{Err: errors.New("status 400")}
-	errs := make([]error, maxConsecutiveRejections+1) // one rejection past the limit, then success
-	for i := range errs {
-		errs[i] = perm
-	}
-	exp := &scriptedExporter{errs: errs}
+	exp := &contentExporter{}
 	q := newTestQueue(t, exp)
-	const total = maxConsecutiveRejections + 2
-	enqueueBodies(t, q, total)
+	const total = 2*maxConsecutiveRejections + 1
+	var bodies []string
+	for i := range total {
+		bodies = append(bodies, fmt.Sprintf("bad%d", i))
+	}
+	putEntries(t, q, bodyPayloads(t, bodies...)...)
 
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && bucketKeyCount(t, q.db) > total-maxConsecutiveRejections {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Once the breaker has tripped, each retry is one request (no split
+	// cascade), and retries are spaced by the backoff (at least 250 ms).
+	before := len(exp.callTimes())
+	time.Sleep(exportBackoffInitial)
+	if extra := len(exp.callTimes()) - before; extra > 2 {
+		t.Fatalf("%d requests in %v after the breaker tripped, want at most 2 (one per backoff)", extra, exportBackoffInitial)
+	}
+	if n := bucketKeyCount(t, q.db); n != total-maxConsecutiveRejections {
+		t.Fatalf("got %d keys, want %d (only %d dropped)", n, total-maxConsecutiveRejections, maxConsecutiveRejections)
+	}
+
+	exp.setAcceptAll()
 	waitEmpty(t, q, 5*time.Second)
-	calls := exp.callTimes()
-	// maxConsecutiveRejections dropped; the next entry is rejected once,
-	// kept, and retried with success; then the last entry is exported.
-	if want := maxConsecutiveRejections + 3; len(calls) != want {
-		t.Fatalf("got %d Export calls, want %d", len(calls), want)
-	}
-	kept := maxConsecutiveRejections // index of the first kept rejection
-	if minBackoff := exportBackoffInitial / 2; calls[kept+1].Sub(calls[kept]) < minBackoff {
-		t.Fatalf("retried the kept entry after %v, want a backoff of at least %v", calls[kept+1].Sub(calls[kept]), minBackoff)
-	}
-	if gap := calls[kept-1].Sub(calls[0]); gap >= exportBackoffInitial/2 {
-		t.Fatalf("drops before the limit took %v, want no backoff", gap)
+	if got, want := exp.delivered(), bodies[maxConsecutiveRejections:]; !slices.Equal(got, want) {
+		t.Fatalf("delivered %v, want %v", got, want)
 	}
 }
 
 // TestConsumerRejectionStreakResetsOnSuccess verifies that an export success
-// between rejections resets the circuit breaker, so isolated bad batches keep
-// being dropped.
+// between rejections resets the circuit breaker, so isolated bad entries keep
+// being dropped even when there are more than maxConsecutiveRejections.
 func TestConsumerRejectionStreakResetsOnSuccess(t *testing.T) {
-	perm := &exporter.PermanentError{Err: errors.New("status 400")}
-	var errs []error
-	for range maxConsecutiveRejections + 1 {
-		errs = append(errs, perm, nil) // rejection, success, rejection, success, ...
-	}
-	exp := &scriptedExporter{errs: errs}
+	exp := &contentExporter{}
 	q := newTestQueue(t, exp)
-	enqueueBodies(t, q, len(errs))
+	var bodies, good []string
+	for i := range maxConsecutiveRejections + 1 {
+		g := fmt.Sprintf("g%d", i)
+		bodies = append(bodies, g, fmt.Sprintf("bad%d", i))
+		good = append(good, g)
+	}
+	putEntries(t, q, bodyPayloads(t, bodies...)...)
 
 	waitEmpty(t, q, 5*time.Second)
-	calls := exp.callTimes()
-	if len(calls) != len(errs) {
-		t.Fatalf("got %d Export calls, want %d (every rejection dropped, none kept)", len(calls), len(errs))
+	if got := exp.delivered(); !slices.Equal(got, good) {
+		t.Fatalf("delivered %v, want %v", got, good)
 	}
+	calls := exp.callTimes()
 	if gap := calls[len(calls)-1].Sub(calls[0]); gap >= exportBackoffInitial/2 {
 		t.Fatalf("calls spread over %v, want no backoff", gap)
+	}
+}
+
+// TestConsumerRecoversAfterBreakerTripsInBatch verifies that a tripped
+// circuit breaker does not pin a batch that mixes good and rejected entries:
+// the consumer sends the first entry alone, its success resets the breaker,
+// and the rejected entries after it are dropped again.
+func TestConsumerRecoversAfterBreakerTripsInBatch(t *testing.T) {
+	exp := &contentExporter{}
+	q := newTestQueue(t, exp)
+	var bodies []string
+	for i := range maxConsecutiveRejections {
+		bodies = append(bodies, fmt.Sprintf("bad%d", i))
+	}
+	bodies = append(bodies, "g0", "bad-late", "g1")
+	putEntries(t, q, bodyPayloads(t, bodies...)...)
+
+	waitEmpty(t, q, 5*time.Second)
+	if got, want := exp.delivered(), []string{"g0", "g1"}; !slices.Equal(got, want) {
+		t.Fatalf("delivered %v, want %v", got, want)
+	}
+}
+
+// TestConsumerDropsCorruptEntriesInBatch verifies that corrupt entries in a
+// coalesced batch are found by the per-entry decode and dropped before the
+// request is sent, the good entries are delivered in order, and corrupt
+// entries do not count toward the circuit breaker (more than
+// maxConsecutiveRejections of them in a row are all dropped).
+func TestConsumerDropsCorruptEntriesInBatch(t *testing.T) {
+	exp := &contentExporter{}
+	q := newTestQueue(t, exp)
+	good := bodyPayloads(t, "g1", "g2")
+	payloads := [][]byte{good[0]}
+	for range maxConsecutiveRejections + 2 {
+		payloads = append(payloads, []byte{0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f}) // field 1, impossible length
+	}
+	payloads = append(payloads, good[1])
+	putEntries(t, q, payloads...)
+
+	waitEmpty(t, q, 5*time.Second)
+	if got, want := exp.delivered(), []string{"g1", "g2"}; !slices.Equal(got, want) {
+		t.Fatalf("delivered %v, want %v", got, want)
 	}
 }
 
@@ -760,5 +938,55 @@ func TestJitterSpreadsSleeps(t *testing.T) {
 	}
 	if len(seen) < 50 {
 		t.Fatalf("only %d distinct sleeps in 100 draws, want spread", len(seen))
+	}
+}
+
+// TestConsumerSendsNoEmptyRequest verifies that draining the queue to empty
+// does not send an empty request: the consumer reads one more (empty) batch
+// to see that the queue is empty.
+func TestConsumerSendsNoEmptyRequest(t *testing.T) {
+	exp := &contentExporter{}
+	q := newTestQueue(t, exp)
+	putEntries(t, q, bodyPayloads(t, "only")...)
+
+	waitEmpty(t, q, 5*time.Second)
+	time.Sleep(100 * time.Millisecond) // let the consumer read the empty queue
+	if n := len(exp.callTimes()); n != 1 {
+		t.Fatalf("got %d Export calls, want 1 (no empty request)", n)
+	}
+}
+
+// TestConsumerDropsTruncatedEntryFollowedByGoodOne covers the case where a
+// merged decode would not catch corruption: a truncated entry whose last
+// field runs past its end can borrow bytes from the next entry, so the
+// concatenation may still decode. Each entry is therefore decoded on its own:
+// the truncated one is dropped and the next one is delivered intact.
+func TestConsumerDropsTruncatedEntryFollowedByGoodOne(t *testing.T) {
+	p := bodyPayloads(t, "g1", "truncated entry with a longer body", "g2")
+	u := &plog.ProtoUnmarshaler{}
+	// Cut the middle entry so that it fails alone but its concatenation with
+	// the next entry still decodes: the case a merged decode would miss.
+	var truncated []byte
+	for cut := 1; cut < len(p[1]); cut++ {
+		tr := p[1][:len(p[1])-cut]
+		if _, err := u.UnmarshalLogs(tr); err == nil {
+			continue
+		}
+		if _, err := u.UnmarshalLogs(append(slices.Clone(tr), p[2]...)); err == nil {
+			truncated = tr
+			break
+		}
+	}
+	if truncated == nil {
+		t.Fatal("test setup: no truncation that decodes only when merged")
+	}
+
+	exp := &contentExporter{}
+	q := newTestQueue(t, exp)
+	putEntries(t, q, p[0], truncated, p[2])
+
+	waitEmpty(t, q, 5*time.Second)
+	if got, want := exp.delivered(), []string{"g1", "g2"}; !slices.Equal(got, want) {
+		t.Fatalf("delivered %v, want %v", got, want)
 	}
 }

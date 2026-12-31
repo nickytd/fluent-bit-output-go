@@ -74,15 +74,17 @@ func jitteredRetrySleep(backoff, requested time.Duration) time.Duration {
 }
 
 // Bounds for one drain batch. The consumer copies at most this many entries,
-// or this many payload bytes, out of bbolt in a short read txn. It exports
-// them with no txn open, then deletes them. This keeps read txns short, so
-// Enqueue never waits on a network call to remap the file, and caps the
-// crash-replay window at one batch. The byte cap bounds the copied protobuf
-// payloads only: one entry larger than the cap is still read on its own, and
-// each entry is decoded into plog.Logs one at a time during export.
+// or this many payload bytes, out of bbolt in a short read txn, and exports
+// them as one merged request with no txn open, then deletes them. This keeps read
+// txns short, so Enqueue never waits on a network call to remap the file,
+// and caps the crash-replay window at one batch.
+//
+// The byte cap is also the request size cap: 3 MiB leaves headroom under the
+// 4 MiB that gRPC servers accept by default. One entry larger than the cap is
+// still read, and sent, on its own.
 const (
 	batchMaxEntries = 100
-	batchMaxBytes   = 4 << 20
+	batchMaxBytes   = 3 << 20
 )
 
 // entry is one queue item copied out of bbolt. The bytes that bbolt returns
@@ -169,15 +171,23 @@ func (q *Queue) drainBatch(
 
 // batchResult is the outcome of exportBatch.
 type batchResult struct {
-	keys       [][]byte      // entries to delete: exported, undecodable, or permanently rejected
+	keys       [][]byte      // entries to delete: exported, corrupt, or permanently rejected
 	failed     bool          // an Export failed with a retryable error
 	retryDelay time.Duration // delay the backend asked for, 0 if none
 }
 
-// exportBatch exports the entries in batch in order. It stops at the first
-// retryable failure, so retries keep FIFO order. An entry that cannot be
-// decoded, or that the backend permanently rejects, is dropped: it would
-// never succeed, and keeping it would block the queue behind it forever.
+// exportBatch exports batch as one request. Each entry is decoded on its
+// own first: that is the corruption check, and a corrupt entry is dropped
+// here (a merged decode could miss it, because a truncated entry can borrow
+// bytes from the next one). The decoded entries are then merged into one
+// request, in order.
+//
+// If the backend rejects the request permanently, the batch is split in half
+// and each half is sent the same way, the first half first, so FIFO order
+// holds. Splitting ends at single entries, which go through the circuit
+// breaker (see dropRejected). It stops at the first retryable failure and
+// leaves the rest queued.
+//
 // exportBatch also stops when ctx is cancelled. The remaining entries stay
 // queued for the next start, and a shutdown is not logged or counted as an
 // export failure.
@@ -189,61 +199,140 @@ func (q *Queue) exportBatch(
 	batch []entry,
 ) batchResult {
 	res := batchResult{keys: make([][]byte, 0, len(batch))}
+	group := make([]entry, 0, len(batch))
+	request := plog.NewLogs()
 	for _, e := range batch {
-		if ctx.Err() != nil {
-			return res
-		}
 		logs, err := unmarshaler.UnmarshalLogs(e.data)
 		if err != nil {
-			// A payload we cannot decode will never succeed on retry,
-			// so drop it rather than pin the queue on a poison record.
-			logger.Error("consumer: unmarshal error, dropping payload", "err", err)
-			q.countExport(ctx, q.attrDropped)
+			// A payload we cannot decode will never succeed on retry, so
+			// drop it rather than pin the queue on a poison entry.
+			logger.Error("consumer: corrupt payload, dropping it", "err", err)
+			q.countExport(ctx, q.attrDropped, 1)
 			res.keys = append(res.keys, e.key)
 			continue
 		}
-
-		if err := exp.Export(ctx, logs); err != nil {
-			if ctx.Err() != nil {
-				return res
-			}
-			if exporter.IsPermanent(err) {
-				if q.rejectStreak < maxConsecutiveRejections {
-					q.rejectStreak++
-					logger.Error("consumer: backend permanently rejected payload, dropping it",
-						"err", err, "log_records", logs.LogRecordCount())
-					q.countExport(ctx, q.attrDropped)
-					res.keys = append(res.keys, e.key)
-					continue
-				}
-				// Circuit breaker: keep the entry and back off like any
-				// retryable failure until an export succeeds.
-				logger.Error("consumer: backend rejected every recent payload and looks misconfigured; keeping payloads until an export succeeds",
-					"err", err, "rejected_in_a_row", q.rejectStreak)
-				q.countExport(ctx, q.attrFailure)
-				res.failed = true
-				return res
-			}
-			logger.Error("consumer: export error, preserving payload for retry", "err", err)
-			q.countExport(ctx, q.attrFailure)
-			res.failed = true
-			res.retryDelay, _ = exporter.RetryDelay(err)
-			// Stop on the first failure: further keys are almost certainly
-			// going to hit the same error, and deleting later successes
-			// while leaving earlier failures would reorder retries.
-			return res
-		}
-		q.countExport(ctx, q.attrSuccess)
-		q.rejectStreak = 0
-		res.keys = append(res.keys, e.key)
+		logs.ResourceLogs().MoveAndAppendTo(request.ResourceLogs())
+		group = append(group, e)
+	}
+	if len(group) > 0 {
+		q.exportGroup(ctx, logger, exp, unmarshaler, group, request, &res)
 	}
 	return res
 }
 
-// countExport adds one export attempt with the given outcome attributes.
-func (q *Queue) countExport(ctx context.Context, outcome metric.MeasurementOption) {
+// exportGroup sends request, the merged entries of group. It returns false
+// when the caller must stop: a retryable failure, the circuit breaker, or
+// shutdown.
+func (q *Queue) exportGroup(
+	ctx context.Context,
+	logger *slog.Logger,
+	exp exporter.Exporter,
+	unmarshaler plog.Unmarshaler,
+	group []entry,
+	request plog.Logs,
+	res *batchResult,
+) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if len(group) > 1 && q.rejectStreak >= maxConsecutiveRejections {
+		// The breaker has tripped: probe with the first entry alone. If the
+		// backend accepts it, the streak resets and the rest goes out as
+		// usual; if not, it is kept and the consumer backs off. That is one
+		// request per backoff, and a batch that mixes good and rejected
+		// entries cannot stay pinned behind the breaker.
+		return q.exportSplit(ctx, logger, exp, unmarshaler, group, 1, res)
+	}
+	records := request.LogRecordCount()
+	err := exp.Export(ctx, request)
+	switch {
+	case err == nil:
+		q.countExport(ctx, q.attrSuccess, len(group))
+		q.rejectStreak = 0
+		for _, e := range group {
+			res.keys = append(res.keys, e.key)
+		}
+		return true
+	case ctx.Err() != nil:
+		return false
+	case exporter.IsPermanent(err) && len(group) > 1:
+		logger.Warn("consumer: backend rejected a request; splitting it to find the rejected entry",
+			"err", err, "entries", len(group))
+		return q.exportSplit(ctx, logger, exp, unmarshaler, group, len(group)/2, res)
+	case exporter.IsPermanent(err):
+		return q.dropRejected(ctx, logger, err, group, records, res)
+	default:
+		logger.Error("consumer: export error, preserving payloads for retry", "err", err, "entries", len(group))
+		q.countExport(ctx, q.attrFailure, len(group))
+		res.failed = true
+		res.retryDelay, _ = exporter.RetryDelay(err)
+		return false
+	}
+}
+
+// exportSplit sends group[:at], then group[at:]. Each part is decoded again
+// from its stored bytes: exportGroup's request was moved out of the entries,
+// and splitting only happens on the rare rejection path.
+func (q *Queue) exportSplit(
+	ctx context.Context,
+	logger *slog.Logger,
+	exp exporter.Exporter,
+	unmarshaler plog.Unmarshaler,
+	group []entry,
+	at int,
+	res *batchResult,
+) bool {
+	for _, half := range [][]entry{group[:at], group[at:]} {
+		request, err := decodeGroup(unmarshaler, half)
+		if err != nil {
+			// Cannot happen: exportBatch decoded every entry already.
+			logger.Error("consumer: decode entries for a split request", "err", err)
+			res.failed = true
+			return false
+		}
+		if !q.exportGroup(ctx, logger, exp, unmarshaler, half, request, res) {
+			return false
+		}
+	}
+	return true
+}
+
+// dropRejected handles a permanently rejected single entry. It is dropped
+// while the circuit breaker allows it. Otherwise it is kept and a failure is
+// reported, so the consumer backs off until an export succeeds.
+func (q *Queue) dropRejected(ctx context.Context, logger *slog.Logger, err error, group []entry, records int, res *batchResult) bool {
+	if q.rejectStreak < maxConsecutiveRejections {
+		q.rejectStreak++
+		logger.Error("consumer: backend permanently rejected payload, dropping it",
+			"err", err, "log_records", records)
+		q.countExport(ctx, q.attrDropped, 1)
+		res.keys = append(res.keys, group[0].key)
+		return true
+	}
+	logger.Error("consumer: backend rejected every recent payload and looks misconfigured; keeping payloads until an export succeeds",
+		"err", err, "rejected_in_a_row", q.rejectStreak, "entries", len(group))
+	q.countExport(ctx, q.attrFailure, len(group))
+	res.failed = true
+	return false
+}
+
+// decodeGroup decodes the entries of group and merges them into one request.
+func decodeGroup(unmarshaler plog.Unmarshaler, group []entry) (plog.Logs, error) {
+	request := plog.NewLogs()
+	for _, e := range group {
+		logs, err := unmarshaler.UnmarshalLogs(e.data)
+		if err != nil {
+			return plog.Logs{}, fmt.Errorf("decode entry: %w", err)
+		}
+		logs.ResourceLogs().MoveAndAppendTo(request.ResourceLogs())
+	}
+	return request, nil
+}
+
+// countExport adds n entries to the exports counter for the given outcome.
+func (q *Queue) countExport(ctx context.Context, outcome metric.MeasurementOption, n int) {
 	if q.exports != nil {
-		q.exports.Add(ctx, 1, outcome)
+		q.exports.Add(ctx, int64(n), outcome)
 	}
 }
 
