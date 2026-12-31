@@ -160,8 +160,8 @@ func (q *Queue) initMetrics(mp metric.MeterProvider, logger *slog.Logger) {
 
 	q.exports, err = meter.Int64Counter(
 		"flbgoout.queue.exports",
-		metric.WithDescription("Total queue drain attempts by outcome: success, failure (kept for retry), or dropped (undecodable or permanently rejected by the backend)."),
-		metric.WithUnit("{attempt}"),
+		metric.WithDescription("Queue entries by export outcome: success, failure (kept for retry), or dropped (corrupt or permanently rejected by the backend)."),
+		metric.WithUnit("{entry}"),
 	)
 	if err != nil {
 		logger.Warn("queue: failed to create export counter", "err", err)
