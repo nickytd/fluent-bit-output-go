@@ -34,6 +34,19 @@ func oneLog() plog.Logs {
 	return logs
 }
 
+// payloadOf encodes logs the way the queue stores them.
+func payloadOf(logs plog.Logs) []byte {
+	b, err := (&plog.ProtoMarshaler{}).MarshalLogs(logs)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func oneLogPayload() []byte { return payloadOf(oneLog()) }
+
+func emptyPayload() []byte { return payloadOf(plog.NewLogs()) }
+
 func TestIsPermanentAndRetryDelay(t *testing.T) {
 	base := errors.New("boom")
 	if IsPermanent(base) {
@@ -111,7 +124,7 @@ func TestHTTPExporterClassifiesStatus(t *testing.T) {
 			defer srv.Close()
 
 			exp := NewHTTP(srv.URL, 5*time.Second, nil, noop.NewMeterProvider(), nil, slog.New(slog.DiscardHandler))
-			err := exp.Export(context.Background(), oneLog())
+			err := exp.Export(context.Background(), oneLogPayload())
 			if err == nil {
 				t.Fatal("want an error")
 			}
@@ -154,7 +167,7 @@ func TestHTTPExporterReusesConnectionAfterError(t *testing.T) {
 
 	exp := NewHTTP(srv.URL, 5*time.Second, nil, noop.NewMeterProvider(), nil, slog.New(slog.DiscardHandler))
 	for range 3 {
-		if err := exp.Export(context.Background(), oneLog()); err == nil {
+		if err := exp.Export(context.Background(), oneLogPayload()); err == nil {
 			t.Fatal("want an error")
 		}
 	}
@@ -174,7 +187,7 @@ func TestHTTPExporterRetryAfterDate(t *testing.T) {
 	defer srv.Close()
 
 	exp := NewHTTP(srv.URL, 5*time.Second, nil, noop.NewMeterProvider(), nil, slog.New(slog.DiscardHandler))
-	d, ok := RetryDelay(exp.Export(context.Background(), oneLog()))
+	d, ok := RetryDelay(exp.Export(context.Background(), oneLogPayload()))
 	// http.TimeFormat has 1 s resolution.
 	if !ok || d < 85*time.Second || d > 91*time.Second {
 		t.Fatalf("RetryDelay = %v %v, want about 90s", d, ok)
@@ -225,6 +238,8 @@ func TestGRPCExporterClassifiesStatus(t *testing.T) {
 		{name: "permission denied", err: status.Error(codes.PermissionDenied, "nope")},
 		{name: "unimplemented", err: status.Error(codes.Unimplemented, "wrong service")},
 		{name: "internal", err: status.Error(codes.Internal, "bug")},
+		{name: "internal undecodable request", err: status.Error(codes.Internal, "grpc: failed to unmarshal the received message: unexpected EOF"), wantPermanent: true},
+		{name: "internal undecodable request, older grpc-go", err: status.Error(codes.Internal, "grpc: error unmarshalling request: proto: cannot parse invalid wire-format data"), wantPermanent: true},
 		{name: "unavailable", err: status.Error(codes.Unavailable, "down")},
 		{name: "resource exhausted without retry info", err: status.Error(codes.ResourceExhausted, "full")},
 		// The gRPC counterpart of HTTP 413: this batch exceeds the server's
@@ -242,7 +257,7 @@ func TestGRPCExporterClassifiesStatus(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
 
-			err = exp.Export(context.Background(), oneLog())
+			err = exp.Export(context.Background(), oneLogPayload())
 			if err == nil {
 				t.Fatal("want an error")
 			}

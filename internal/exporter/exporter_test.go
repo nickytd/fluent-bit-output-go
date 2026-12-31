@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/otel/metric/noop"
 )
 
@@ -134,7 +133,7 @@ func TestHTTPExporterSendsHeaders(t *testing.T) {
 	exp := NewHTTP(srv.URL, 0, nil, noop.NewMeterProvider(), headers, slog.New(slog.DiscardHandler))
 	defer func() { _ = exp.Shutdown(context.Background()) }()
 
-	if err := exp.Export(context.Background(), plog.NewLogs()); err != nil {
+	if err := exp.Export(context.Background(), emptyPayload()); err != nil {
 		t.Fatalf("Export: %v", err)
 	}
 
@@ -158,7 +157,7 @@ func TestHTTPExporterNoHeaders(t *testing.T) {
 	exp := NewHTTP(srv.URL, 0, nil, noop.NewMeterProvider(), nil, slog.New(slog.DiscardHandler))
 	defer func() { _ = exp.Shutdown(context.Background()) }()
 
-	if err := exp.Export(context.Background(), plog.NewLogs()); err != nil {
+	if err := exp.Export(context.Background(), emptyPayload()); err != nil {
 		t.Fatalf("Export: %v", err)
 	}
 
@@ -207,7 +206,7 @@ func TestHTTPExporterTimeout(t *testing.T) {
 	defer func() { _ = exp.Shutdown(context.Background()) }()
 
 	start := time.Now()
-	err := exp.Export(context.Background(), plog.NewLogs())
+	err := exp.Export(context.Background(), emptyPayload())
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -228,7 +227,7 @@ func TestHTTPExporterTLS(t *testing.T) {
 	exp := NewHTTP(srv.URL, 0, srv.Client().Transport.(*http.Transport).TLSClientConfig, noop.NewMeterProvider(), nil, slog.New(slog.DiscardHandler))
 	defer func() { _ = exp.Shutdown(context.Background()) }()
 
-	if err := exp.Export(context.Background(), plog.NewLogs()); err != nil {
+	if err := exp.Export(context.Background(), emptyPayload()); err != nil {
 		t.Fatalf("Export over TLS: %v", err)
 	}
 }

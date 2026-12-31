@@ -172,7 +172,9 @@ file (`<queue_dir>/<id>.db`) under a monotonically-increasing uint64 key.
 
 A single background goroutine drains the queue in FIFO order, calling
 `exp.Export` and deleting each key only after a successful export
-(at-least-once semantics). On export failure it enters a capped exponential
+(at-least-once semantics). The stored bytes are already an OTLP
+`ExportLogsServiceRequest`, so the exporters send them as they are, without
+decoding and re-encoding them. On export failure it enters a capped exponential
 backoff (500 ms → 30 s) rather than dropping records. Each sleep is
 jittered between half the backoff and the full backoff ("equal jitter"), so
 many pods do not retry in lockstep after an outage. When the backend asks for
@@ -187,7 +189,9 @@ A batch is dropped only when retrying can never succeed:
   - HTTP `413`, or gRPC `ResourceExhausted` for a message over the size
     limit;
   - gRPC `InvalidArgument`;
-- the stored payload cannot be decoded.
+- the stored payload is corrupt: the backend cannot decode it (HTTP `400`
+  with an OTLP Status, or gRPC `Internal` "failed to unmarshal the received
+  message").
 
 Dropped batches are logged at ERROR level and counted as
 `flbgoout.queue.exports{status="dropped"}`. Every other error is retried,

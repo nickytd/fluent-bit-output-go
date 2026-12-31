@@ -107,7 +107,7 @@ func TestHTTPExporterCompression(t *testing.T) {
 
 			exp := NewHTTP(srv.URL, 5*time.Second, nil, noop.NewMeterProvider(), nil, slog.New(slog.DiscardHandler), tt.opts...)
 			defer func() { _ = exp.Shutdown(context.Background()) }()
-			if err := exp.Export(context.Background(), oneLog()); err != nil {
+			if err := exp.Export(context.Background(), oneLogPayload()); err != nil {
 				t.Fatalf("Export: %v", err)
 			}
 
@@ -177,7 +177,7 @@ func TestGRPCExporterCompression(t *testing.T) {
 				t.Fatalf("NewGRPC: %v", err)
 			}
 			t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
-			if err := exp.Export(context.Background(), oneLog()); err != nil {
+			if err := exp.Export(context.Background(), oneLogPayload()); err != nil {
 				t.Fatalf("Export: %v", err)
 			}
 
@@ -227,7 +227,7 @@ func TestHTTPExporterFallsBackWhenGzipUnsupported(t *testing.T) {
 	defer func() { _ = exp.Shutdown(context.Background()) }()
 
 	for i := range 2 {
-		if err := exp.Export(context.Background(), oneLog()); err != nil {
+		if err := exp.Export(context.Background(), oneLogPayload()); err != nil {
 			t.Fatalf("Export %d: %v", i, err)
 		}
 	}
@@ -259,7 +259,7 @@ func TestHTTPExporterHeadersCannotOverrideEncoding(t *testing.T) {
 			exp := NewHTTP(srv.URL, 5*time.Second, nil, noop.NewMeterProvider(), headers,
 				slog.New(slog.DiscardHandler), WithCompression(tt.compression))
 			defer func() { _ = exp.Shutdown(context.Background()) }()
-			if err := exp.Export(context.Background(), oneLog()); err != nil {
+			if err := exp.Export(context.Background(), oneLogPayload()); err != nil {
 				t.Fatalf("Export: %v", err)
 			}
 			if got := seen(); len(got) != 1 || got[0] != tt.want {
@@ -314,7 +314,7 @@ func TestGRPCExporterFallsBackWhenGzipUnsupported(t *testing.T) {
 	t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
 
 	for i := range 2 {
-		if err := exp.Export(context.Background(), oneLog()); err != nil {
+		if err := exp.Export(context.Background(), oneLogPayload()); err != nil {
 			t.Fatalf("Export %d: %v", i, err)
 		}
 	}
@@ -337,7 +337,7 @@ func TestGRPCExporterKeepsGzipOnOtherUnimplemented(t *testing.T) {
 		t.Fatalf("NewGRPC: %v", err)
 	}
 	t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
-	if err := exp.Export(context.Background(), oneLog()); err == nil {
+	if err := exp.Export(context.Background(), oneLogPayload()); err == nil {
 		t.Fatal("want the Unimplemented error")
 	}
 	if !exp.(*grpcExporter).gzipOn() {
@@ -361,4 +361,100 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// recordingOTLPServer records the log record count of each request and can
+// answer with a partial success.
+type recordingOTLPServer struct {
+	plogotlp.UnimplementedGRPCServer
+	mu       sync.Mutex
+	records  []int
+	rejected int64
+}
+
+func (s *recordingOTLPServer) Export(_ context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records = append(s.records, req.Logs().LogRecordCount())
+	resp := plogotlp.NewExportResponse()
+	if s.rejected > 0 {
+		resp.PartialSuccess().SetRejectedLogRecords(s.rejected)
+		resp.PartialSuccess().SetErrorMessage("some records rejected")
+	}
+	return resp, nil
+}
+
+func startGRPCServer(t *testing.T, srv plogotlp.GRPCServer) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	s := grpc.NewServer()
+	plogotlp.RegisterGRPCServer(s, srv)
+	go func() { _ = s.Serve(lis) }()
+	t.Cleanup(s.Stop)
+	return lis.Addr().String()
+}
+
+// TestGRPCExporterSendsStoredBytes checks that the raw codec delivers the
+// stored payload to a standard OTLP server (which decodes it with its normal
+// protobuf codec), with and without gzip, and that the response is still
+// decoded for partial success.
+func TestGRPCExporterSendsStoredBytes(t *testing.T) {
+	for _, c := range []Compression{CompressionGzip, CompressionNone} {
+		t.Run(string(c), func(t *testing.T) {
+			srv := &recordingOTLPServer{rejected: 2}
+			addr := startGRPCServer(t, srv)
+			var logBuf syncBuffer
+			exp, err := NewGRPC(addr, 5*time.Second, nil, noop.NewMeterProvider(),
+				slog.New(slog.NewTextHandler(&logBuf, nil)), WithCompression(c))
+			if err != nil {
+				t.Fatalf("NewGRPC: %v", err)
+			}
+			t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+
+			logs := oneLog()
+			logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().AppendEmpty().Body().SetStr("y")
+			if err := exp.Export(context.Background(), payloadOf(logs)); err != nil {
+				t.Fatalf("Export: %v", err)
+			}
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			if len(srv.records) != 1 || srv.records[0] != 2 {
+				t.Fatalf("server got record counts %v, want [2]", srv.records)
+			}
+			if !strings.Contains(logBuf.String(), "partial success") || !strings.Contains(logBuf.String(), "rejected_log_records=2") {
+				t.Fatalf("partial success not reported: %s", logBuf.String())
+			}
+		})
+	}
+}
+
+// TestGRPCExporterCorruptPayloadIsPermanent sends bytes that are not a
+// protobuf message to a real grpc-go server. The server's codec rejects them
+// with Internal "error unmarshalling request", which must be permanent: the
+// consumer no longer decodes entries, so this is how a corrupt queue entry
+// is detected. Retrying it would block the queue forever.
+func TestGRPCExporterCorruptPayloadIsPermanent(t *testing.T) {
+	addr := startGRPCServer(t, &recordingOTLPServer{})
+	exp, err := NewGRPC(addr, 5*time.Second, nil, noop.NewMeterProvider(), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("NewGRPC: %v", err)
+	}
+	t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+
+	err = exp.Export(context.Background(), []byte{0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f}) // field 1 with an impossible length
+	if err == nil {
+		t.Fatal("want an error for a corrupt payload")
+	}
+	if !IsPermanent(err) {
+		t.Fatalf("corrupt payload error is not permanent: %v", err)
+	}
+}
+
+func TestStdoutExporterCorruptPayloadIsPermanent(t *testing.T) {
+	if err := NewStdout().Export(context.Background(), []byte("not a protobuf")); !IsPermanent(err) {
+		t.Fatalf("got %v, want a permanent error", err)
+	}
 }

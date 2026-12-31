@@ -19,7 +19,6 @@ import (
 	"strings"
 	"time"
 
-	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -188,13 +187,9 @@ func logsEndpoint(endpoint string) string {
 	return trimmed + "/v1/logs"
 }
 
-func (e *httpExporter) Export(ctx context.Context, logs plog.Logs) error {
-	req := plogotlp.NewExportRequestFromLogs(logs)
-	body, err := req.MarshalProto()
-	if err != nil {
-		return fmt.Errorf("marshal proto: %w", err)
-	}
-	return e.post(ctx, body)
+// Export posts payload, the protobuf ExportLogsServiceRequest, as it is.
+func (e *httpExporter) Export(ctx context.Context, payload []byte) error {
+	return e.post(ctx, payload)
 }
 
 // post sends the marshalled request body, gzipped while gzip is on. A 415

@@ -12,6 +12,7 @@ import (
 )
 
 type stdoutExporter struct {
+	u plog.ProtoUnmarshaler
 	m plog.JSONMarshaler
 }
 
@@ -21,7 +22,12 @@ func NewStdout() Exporter {
 	return &stdoutExporter{}
 }
 
-func (e *stdoutExporter) Export(_ context.Context, logs plog.Logs) error {
+func (e *stdoutExporter) Export(_ context.Context, payload []byte) error {
+	logs, err := e.u.UnmarshalLogs(payload)
+	if err != nil {
+		// Same treatment as a backend that cannot decode the payload.
+		return &PermanentError{Err: fmt.Errorf("decode payload: %w", err)}
+	}
 	b, err := e.m.MarshalLogs(logs)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)

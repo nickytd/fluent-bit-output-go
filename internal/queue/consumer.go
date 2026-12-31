@@ -98,7 +98,6 @@ func runConsumer(ctx context.Context, q *Queue, logger *slog.Logger, exp exporte
 	// defer fires, so passing it would cause the exporter to abort immediately.
 	defer func() { _ = exp.Shutdown(context.Background()) }()
 
-	unmarshaler := &plog.ProtoUnmarshaler{}
 	backoff := exportBackoffInitial
 
 	for {
@@ -128,7 +127,7 @@ func runConsumer(ctx context.Context, q *Queue, logger *slog.Logger, exp exporte
 		// cond.Wait check above, so a backlog does not contend with Enqueue
 		// on q.mu once per batch.
 		for ctx.Err() == nil {
-			n, failed, requested := q.drainBatch(ctx, logger, exp, unmarshaler)
+			n, failed, requested := q.drainBatch(ctx, logger, exp)
 			if failed {
 				if !sleepCtx(ctx, jitteredRetrySleep(backoff, requested)) {
 					return
@@ -152,14 +151,13 @@ func (q *Queue) drainBatch(
 	ctx context.Context,
 	logger *slog.Logger,
 	exp exporter.Exporter,
-	unmarshaler plog.Unmarshaler,
 ) (int, bool, time.Duration) {
 	batch, err := q.readBatch(batchMaxEntries, batchMaxBytes)
 	if err != nil {
 		logger.Error("consumer: read queue", "err", err)
 		return 0, true, 0
 	}
-	res := q.exportBatch(ctx, logger, exp, unmarshaler, batch)
+	res := q.exportBatch(ctx, logger, exp, batch)
 	if err := q.deleteKeys(res.keys); err != nil {
 		logger.Error("consumer: delete exported payloads", "err", err)
 		return len(batch), true, 0
@@ -169,15 +167,18 @@ func (q *Queue) drainBatch(
 
 // batchResult is the outcome of exportBatch.
 type batchResult struct {
-	keys       [][]byte      // entries to delete: exported, undecodable, or permanently rejected
+	keys       [][]byte      // entries to delete: exported or permanently rejected
 	failed     bool          // an Export failed with a retryable error
 	retryDelay time.Duration // delay the backend asked for, 0 if none
 }
 
-// exportBatch exports the entries in batch in order. It stops at the first
-// retryable failure, so retries keep FIFO order. An entry that cannot be
-// decoded, or that the backend permanently rejects, is dropped: it would
-// never succeed, and keeping it would block the queue behind it forever.
+// exportBatch exports the entries in batch in order. Each entry's stored
+// bytes go to the exporter as they are; the consumer does not decode them.
+// It stops at the first retryable failure, so retries keep FIFO order. An
+// entry that the backend permanently rejects is dropped: it would never
+// succeed, and keeping it would block the queue behind it forever. A corrupt
+// entry is caught the same way, because the backend (or the stdout
+// exporter) cannot decode it and rejects it permanently.
 // exportBatch also stops when ctx is cancelled. The remaining entries stay
 // queued for the next start, and a shutdown is not logged or counted as an
 // export failure.
@@ -185,7 +186,6 @@ func (q *Queue) exportBatch(
 	ctx context.Context,
 	logger *slog.Logger,
 	exp exporter.Exporter,
-	unmarshaler plog.Unmarshaler,
 	batch []entry,
 ) batchResult {
 	res := batchResult{keys: make([][]byte, 0, len(batch))}
@@ -193,17 +193,7 @@ func (q *Queue) exportBatch(
 		if ctx.Err() != nil {
 			return res
 		}
-		logs, err := unmarshaler.UnmarshalLogs(e.data)
-		if err != nil {
-			// A payload we cannot decode will never succeed on retry,
-			// so drop it rather than pin the queue on a poison record.
-			logger.Error("consumer: unmarshal error, dropping payload", "err", err)
-			q.countExport(ctx, q.attrDropped)
-			res.keys = append(res.keys, e.key)
-			continue
-		}
-
-		if err := exp.Export(ctx, logs); err != nil {
+		if err := exp.Export(ctx, e.data); err != nil {
 			if ctx.Err() != nil {
 				return res
 			}
@@ -211,7 +201,7 @@ func (q *Queue) exportBatch(
 				if q.rejectStreak < maxConsecutiveRejections {
 					q.rejectStreak++
 					logger.Error("consumer: backend permanently rejected payload, dropping it",
-						"err", err, "log_records", logs.LogRecordCount())
+						"err", err, "log_records", logRecordCount(e.data))
 					q.countExport(ctx, q.attrDropped)
 					res.keys = append(res.keys, e.key)
 					continue
@@ -238,6 +228,16 @@ func (q *Queue) exportBatch(
 		res.keys = append(res.keys, e.key)
 	}
 	return res
+}
+
+// logRecordCount decodes payload only to count its records for a log line,
+// on the rare drop path. It returns -1 if the payload cannot be decoded.
+func logRecordCount(payload []byte) int {
+	logs, err := (&plog.ProtoUnmarshaler{}).UnmarshalLogs(payload)
+	if err != nil {
+		return -1
+	}
+	return logs.LogRecordCount()
 }
 
 // countExport adds one export attempt with the given outcome attributes.

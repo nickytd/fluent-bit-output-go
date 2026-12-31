@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -26,14 +25,14 @@ import (
 
 type grpcExporter struct {
 	gzip     *gzipSwitch
-	client   plogotlp.GRPCClient
 	conn     *grpc.ClientConn
 	timeout  time.Duration
 	logger   *slog.Logger
 	rejected metric.Int64Counter
 }
 
-// NewGRPC returns an Exporter that sends via plogotlp.GRPCClient.
+// NewGRPC returns an Exporter that calls the OTLP logs Export RPC with the
+// stored request bytes (see rawCodec).
 // timeout is applied per Export call via context.WithTimeout; zero means no timeout.
 // tlsCfg (may be nil) selects transport credentials: nil → insecure, non-nil → TLS.
 // mp is used to register gRPC client metrics via stats/opentelemetry; pass a noop provider to disable.
@@ -55,7 +54,6 @@ func NewGRPC(endpoint string, timeout time.Duration, tlsCfg *tls.Config, mp metr
 	}
 	return &grpcExporter{
 		gzip:     newGzipSwitch(applyOptions(opts).compression, logger, "grpc"),
-		client:   plogotlp.NewGRPCClient(conn),
 		conn:     conn,
 		timeout:  timeout,
 		logger:   logger,
@@ -63,16 +61,23 @@ func NewGRPC(endpoint string, timeout time.Duration, tlsCfg *tls.Config, mp metr
 	}, nil
 }
 
-func (e *grpcExporter) Export(ctx context.Context, logs plog.Logs) error {
+// Export sends payload, the protobuf ExportLogsServiceRequest, as it is.
+func (e *grpcExporter) Export(ctx context.Context, payload []byte) error {
 	if e.timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, e.timeout)
 		defer cancel()
 	}
-	req := plogotlp.NewExportRequestFromLogs(logs)
-	resp, err := e.export(ctx, req)
+	respBytes, err := e.export(ctx, rawMessage(payload))
 	if err != nil {
 		return grpcStatusError(err)
+	}
+	// The backend has accepted the records, so the response is only read to
+	// report a partial success; a bad response must not fail the export.
+	resp := plogotlp.NewExportResponse()
+	if err := resp.UnmarshalProto(respBytes); err != nil {
+		e.logger.Warn("otlp grpc: decoding response", "err", err)
+		return nil
 	}
 	ps := resp.PartialSuccess()
 	if ps.RejectedLogRecords() != 0 || ps.ErrorMessage() != "" {
@@ -87,18 +92,25 @@ func (e *grpcExporter) Export(ctx context.Context, logs plog.Logs) error {
 	return nil
 }
 
-// export sends req, gzipped while gzip is on. If the server has no gzip
-// decompressor, export turns gzip off for good and sends req again
-// uncompressed.
-func (e *grpcExporter) export(ctx context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+// export calls the Export RPC with req, gzipped while gzip is on. If the
+// server has no gzip decompressor, export turns gzip off for good and sends
+// req again uncompressed.
+func (e *grpcExporter) export(ctx context.Context, req rawMessage) (rawMessage, error) {
 	if !e.gzip.enabled() {
-		return e.client.Export(ctx, req)
+		return e.invoke(ctx, req)
 	}
-	resp, err := e.client.Export(ctx, req, grpc.UseCompressor(grpcCompressorName))
+	resp, err := e.invoke(ctx, req, grpc.UseCompressor(grpcCompressorName))
 	if err != nil && isDecompressorMissing(err) {
 		e.gzip.disable(err.Error())
-		return e.client.Export(ctx, req)
+		return e.invoke(ctx, req)
 	}
+	return resp, err
+}
+
+func (e *grpcExporter) invoke(ctx context.Context, req rawMessage, opts ...grpc.CallOption) (rawMessage, error) {
+	var resp rawMessage
+	opts = append(opts, grpc.ForceCodecV2(rawCodec{}))
+	err := e.conn.Invoke(ctx, logsExportMethod, req, &resp, opts...)
 	return resp, err
 }
 
@@ -117,6 +129,10 @@ func isDecompressorMissing(err error) bool {
 // grpcStatusError classifies an Export error.
 //   - InvalidArgument rejects this batch: retrying cannot help, so the error
 //     is permanent.
+//   - Internal "grpc: failed to unmarshal the received message" (older
+//     grpc-go: "grpc: error unmarshalling request") is how a grpc-go server
+//     rejects a payload it cannot decode (a corrupt queue entry). It is
+//     permanent too; other Internal errors are retried.
 //   - ResourceExhausted for a message over the size limit is the gRPC
 //     counterpart of HTTP 413, so it is permanent too. Other
 //     ResourceExhausted errors mean the server is overloaded and are retried.
@@ -131,7 +147,7 @@ func grpcStatusError(err error) error {
 	if !ok {
 		return wrapped
 	}
-	if st.Code() == codes.InvalidArgument || isMessageTooLarge(st) {
+	if st.Code() == codes.InvalidArgument || isMessageTooLarge(st) || isUndecodableRequest(st) {
 		return &PermanentError{Err: wrapped}
 	}
 	for _, d := range st.Details() {
@@ -148,6 +164,20 @@ func grpcStatusError(err error) error {
 // detail for it, so the message is matched.
 func isMessageTooLarge(st *status.Status) bool {
 	return st.Code() == codes.ResourceExhausted && strings.Contains(st.Message(), "message larger than max")
+}
+
+// isUndecodableRequest reports whether st is a grpc-go server's rejection of
+// a request that its codec cannot decode. grpc-go has no dedicated code or
+// detail for it, so the message is matched (current and older wording). The
+// client can produce the same wording for a response it cannot decode, but
+// rawCodec never fails to decode, so here it always means the request.
+func isUndecodableRequest(st *status.Status) bool {
+	if st.Code() != codes.Internal {
+		return false
+	}
+	msg := st.Message()
+	return strings.Contains(msg, "failed to unmarshal the received message") ||
+		strings.Contains(msg, "error unmarshalling request")
 }
 
 func (e *grpcExporter) Shutdown(_ context.Context) error {

@@ -31,16 +31,14 @@ type stubExporter struct {
 	calls      int
 	failUntil  int
 	alwaysFail bool
-	lastLogs   plog.Logs
-	seen       []plog.Logs
+	payloads   [][]byte
 }
 
-func (e *stubExporter) Export(_ context.Context, logs plog.Logs) error {
+func (e *stubExporter) Export(_ context.Context, payload []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls++
-	e.seen = append(e.seen, logs)
-	e.lastLogs = logs
+	e.payloads = append(e.payloads, slices.Clone(payload))
 	if e.alwaysFail {
 		return errors.New("stub: forced failure")
 	}
@@ -266,37 +264,87 @@ func TestConsumerBackoffCappedAndInterruptible(t *testing.T) {
 	}
 }
 
-// TestConsumerDeletesUnmarshalablePayload verifies that a corrupt payload is
-// dropped instead of pinning the queue on it forever. This is the one place
-// where deleting-on-error remains correct behavior.
-func TestConsumerDeletesUnmarshalablePayload(t *testing.T) {
+// TestConsumerSendsStoredBytesUnchanged verifies that the consumer hands
+// the exporter the stored bytes as they are, without decoding and
+// re-encoding them.
+func TestConsumerSendsStoredBytesUnchanged(t *testing.T) {
 	exp := &stubExporter{}
 	q := newTestQueue(t, exp)
 
-	// Write raw bytes that are not a valid plog.Logs proto.
+	data, err := (&plog.ProtoMarshaler{}).MarshalLogs(newLogsWithBody("as stored"))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := q.Enqueue(data); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	waitEmpty(t, q, 2*time.Second)
+
+	exp.mu.Lock()
+	defer exp.mu.Unlock()
+	if len(exp.payloads) != 1 || !bytes.Equal(exp.payloads[0], data) {
+		t.Fatalf("exporter got %d payloads, want exactly the stored bytes", len(exp.payloads))
+	}
+}
+
+// TestConsumerDropsCorruptPayloadRejectedByExporter verifies how a corrupt
+// entry is handled now that the consumer does not decode entries: it reaches
+// the exporter unchanged, the backend (or the stdout exporter) cannot decode
+// it and rejects it permanently, and the consumer drops it instead of
+// pinning the queue on it.
+func TestConsumerDropsCorruptPayloadRejectedByExporter(t *testing.T) {
+	corrupt := []byte("not a valid proto")
+	var got [][]byte
+	var mu sync.Mutex
+	exp := &funcExporter{fn: func(payload []byte) error {
+		mu.Lock()
+		got = append(got, slices.Clone(payload))
+		mu.Unlock()
+		if bytes.Equal(payload, corrupt) {
+			return &exporter.PermanentError{Err: errors.New("cannot decode payload")}
+		}
+		return nil
+	}}
+	q := newTestQueue(t, exp)
+
 	var key [8]byte
 	binary.BigEndian.PutUint64(key[:], 1)
 	if err := q.db.Update(func(tx *bolt.Tx) error {
-		return tx.Bucket([]byte("logs")).Put(key[:], []byte("not a valid proto"))
+		return tx.Bucket([]byte("logs")).Put(key[:], corrupt)
 	}); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	// Signal the consumer so it wakes without waiting for a full Enqueue.
+	q.mu.Lock()
 	q.cond.Signal()
+	q.mu.Unlock()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if bucketKeyCount(t, q.db) == 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	waitEmpty(t, q, 2*time.Second)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 || !bytes.Equal(got[0], corrupt) {
+		t.Fatalf("exporter got %q, want the corrupt bytes once", got)
 	}
+}
 
-	if n := bucketKeyCount(t, q.db); n != 0 {
-		t.Fatalf("corrupt payload should be dropped, bucket still has %d keys", n)
+// funcExporter calls fn for each Export.
+type funcExporter struct {
+	fn func([]byte) error
+}
+
+func (e *funcExporter) Export(_ context.Context, payload []byte) error { return e.fn(payload) }
+
+func (e *funcExporter) Shutdown(context.Context) error { return nil }
+
+func TestLogRecordCount(t *testing.T) {
+	data, err := (&plog.ProtoMarshaler{}).MarshalLogs(newLogsWithBody("x"))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
 	}
-	if exp.callCount() != 0 {
-		t.Fatalf("corrupt payload must not reach Export, got %d calls", exp.callCount())
+	if n := logRecordCount(data); n != 1 {
+		t.Fatalf("got %d, want 1", n)
+	}
+	if n := logRecordCount([]byte{0x0a, 0xff}); n != -1 {
+		t.Fatalf("corrupt payload: got %d, want -1", n)
 	}
 }
 
@@ -320,7 +368,7 @@ func newBlockingExporter(passThrough int) *blockingExporter {
 	}
 }
 
-func (e *blockingExporter) Export(ctx context.Context, _ plog.Logs) error {
+func (e *blockingExporter) Export(ctx context.Context, _ []byte) error {
 	e.mu.Lock()
 	e.calls++
 	n := e.calls
@@ -572,7 +620,7 @@ type scriptedExporter struct {
 	calls []time.Time
 }
 
-func (e *scriptedExporter) Export(context.Context, plog.Logs) error {
+func (e *scriptedExporter) Export(context.Context, []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	n := len(e.calls)

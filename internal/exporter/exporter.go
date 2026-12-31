@@ -11,15 +11,19 @@ import (
 	"context"
 	"fmt"
 	"time"
-
-	"go.opentelemetry.io/collector/pdata/plog"
 )
 
 // Exporter is the sink for marshalled log batches drained from the queue.
 // Implementations must be safe for concurrent Shutdown but Export is only
 // called from a single consumer goroutine.
+//
+// payload is a protobuf-encoded OTLP ExportLogsServiceRequest. The queue
+// stores plog.ProtoMarshaler output (LogsData), which is wire-identical:
+// both messages carry resource_logs as field 1. The network exporters send
+// the bytes as they are, without decoding and re-encoding them. A payload
+// that the backend cannot decode is rejected with a PermanentError.
 type Exporter interface {
-	Export(ctx context.Context, logs plog.Logs) error
+	Export(ctx context.Context, payload []byte) error
 	Shutdown(ctx context.Context) error
 }
 

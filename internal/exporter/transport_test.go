@@ -23,7 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/otel/metric/noop"
 )
 
@@ -56,7 +55,7 @@ func TestHTTPExporterUsesHTTP2WithTLS(t *testing.T) {
 
 	exp := NewHTTP(srv.URL, 0, tlsCfg, noop.NewMeterProvider(), nil, slog.New(slog.DiscardHandler))
 	defer func() { _ = exp.Shutdown(context.Background()) }()
-	if err := exp.Export(context.Background(), plog.NewLogs()); err != nil {
+	if err := exp.Export(context.Background(), emptyPayload()); err != nil {
 		t.Fatalf("Export: %v", err)
 	}
 
@@ -196,7 +195,7 @@ func TestHTTPExporterThroughHTTPProxy(t *testing.T) {
 		slog.New(slog.DiscardHandler), http.ProxyURL(proxyURL))
 	defer func() { _ = exp.Shutdown(context.Background()) }()
 
-	if err := exp.Export(context.Background(), plog.NewLogs()); err != nil {
+	if err := exp.Export(context.Background(), emptyPayload()); err != nil {
 		t.Fatalf("Export through proxy: %v", err)
 	}
 	want := strings.TrimPrefix(collector.URL, "https://")
@@ -217,7 +216,7 @@ func TestHTTPExporterRejectsHTTPSProxyWithCustomTLS(t *testing.T) {
 		slog.New(slog.DiscardHandler), http.ProxyURL(proxyURL))
 	defer func() { _ = exp.Shutdown(context.Background()) }()
 
-	err := exp.Export(context.Background(), plog.NewLogs())
+	err := exp.Export(context.Background(), emptyPayload())
 	if err == nil || !strings.Contains(err.Error(), "http://") {
 		t.Fatalf("got %v, want an error that says to use an http:// proxy URL", err)
 	}
@@ -303,7 +302,7 @@ func TestHTTPExporterShutdownClosesIdleConnections(t *testing.T) {
 	defer srv.Close()
 
 	exp := NewHTTP(srv.URL, 5*time.Second, nil, noop.NewMeterProvider(), nil, slog.New(slog.DiscardHandler))
-	if err := exp.Export(context.Background(), plog.NewLogs()); err != nil {
+	if err := exp.Export(context.Background(), emptyPayload()); err != nil {
 		t.Fatalf("Export: %v", err)
 	}
 	_ = exp.Shutdown(context.Background())
