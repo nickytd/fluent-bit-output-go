@@ -28,9 +28,15 @@ GO_LDFLAGS   := -X main.version=$(VERSION) -X main.commit=$(REVISION)
 .PHONY: all
 all: check unit-test build
 
-$(ROOT_DIR)/bin/$(PLUGIN_NAME).so: $(wildcard *.go) go.mod
+# Always run go build: its build cache knows every input (sources, deleted
+# files, cgo, embeds, ldflags) and a cached build is fast. A make prerequisite
+# list would miss some of them and leave a stale .so.
+$(ROOT_DIR)/bin/$(PLUGIN_NAME).so: FORCE
 	@mkdir -p $(ROOT_DIR)/bin
-	go build -buildmode=c-shared -ldflags='$(GO_LDFLAGS)' -o $@ .
+	cd $(ROOT_DIR) && go build -buildmode=c-shared -ldflags='$(GO_LDFLAGS)' -o $@ .
+
+.PHONY: FORCE
+FORCE:
 
 .PHONY: build
 build: $(ROOT_DIR)/bin/$(PLUGIN_NAME).so
