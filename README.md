@@ -37,6 +37,13 @@ into a shared volume for a co-located `fluent-bit` container to load with `-e`.
   - `span_id` (16 hex digits) → `LogRecord.SpanID`; a `trace_id` or `span_id`
     in any other form is kept as an attribute
   - everything else → `LogRecord.Attributes`
+- Keeps **OTLP fields from Fluent Bit's `opentelemetry` input**. That input
+  stores every field of a log record except the body in the record's v2
+  metadata. The plugin reads them from there: observed timestamp, severity,
+  attributes, trace ID, span ID, flags and event name. The body keeps its type
+  (a string, number or bool body from `{"log": …}`, a map body as a map), as
+  with the built-in `opentelemetry` output. For these records,
+  `resource_attributes` applies to the OTLP record attributes.
 - **Resource attribute promotion** via `resource_attributes` — a
   comma-separated list of record field names to route to OTLP resource
   attributes instead of log record attributes. Backends such as

@@ -33,7 +33,11 @@ const (
 // FlushCtx invocation and hand it to ProcessRecords.
 type DecodedRecord struct {
 	Timestamp any
-	Record    map[any]any
+	// Metadata is the v2 record metadata (header[1]), or nil. Records from
+	// Fluent Bit's opentelemetry input keep their OTLP fields in it, under
+	// "otlp".
+	Metadata map[any]any
+	Record   map[any]any
 }
 
 // ProcessRecords collapses one FlushCtx worth of records into a single
@@ -79,8 +83,11 @@ func ProcessRecords(records []DecodedRecord, resourceAttrs map[string]struct{}) 
 
 			lr := currentSL.LogRecords().AppendEmpty()
 
-			// fill in log record fields from the record
-			populateLogRecord(lr, rec.Timestamp, rec.Record, currentRL.Resource(), resourceAttrs)
+			if otlp, ok := otlpMetadata(rec.Metadata); ok {
+				populateOTLPRecord(lr, rec.Timestamp, rec.Record, otlp, currentRL.Resource(), resourceAttrs)
+			} else {
+				populateLogRecord(lr, rec.Timestamp, rec.Record, currentRL.Resource(), resourceAttrs)
+			}
 		}
 	}
 
@@ -109,13 +116,17 @@ func extractUnixSec(ts any) int64 {
 	}
 }
 
-func populateLogRecord(lr plog.LogRecord, ts any, record map[any]any, resource pcommon.Resource, resourceAttrs map[string]struct{}) {
+func setTimestamp(lr plog.LogRecord, ts any) {
 	switch t := ts.(type) {
 	case output.FLBTime:
 		lr.SetTimestamp(pcommon.NewTimestampFromTime(t.Time))
 	case uint64:
 		lr.SetTimestamp(pcommon.NewTimestampFromTime(time.Unix(int64(t), 0))) // #nosec G115 -- t is a Fluent Bit uint64 timestamp (Unix seconds), safe within int64 range
 	}
+}
+
+func populateLogRecord(lr plog.LogRecord, ts any, record map[any]any, resource pcommon.Resource, resourceAttrs map[string]struct{}) {
+	setTimestamp(lr, ts)
 
 	// level fills in the severity text and number that the record does not
 	// set itself, so the result does not depend on map iteration order.

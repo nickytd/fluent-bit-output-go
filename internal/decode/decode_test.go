@@ -448,3 +448,36 @@ func TestChunkStrAndBin(t *testing.T) {
 		t.Errorf("bin = %#v, want []byte", r["bin"])
 	}
 }
+
+// TestChunkKeepsV2Metadata verifies that the v2 metadata (header[1]) is
+// passed on as DecodedRecord.Metadata, that a v1 record or a header without
+// metadata gives nil, and that a metadata value that is not a map is ignored
+// rather than dropping the record.
+func TestChunkKeepsV2Metadata(t *testing.T) {
+	withMeta := func(meta any) []byte {
+		b := []byte{0x92, 0x92}
+		b = append(b, eventTime(1700000000, 0)...)
+		b = append(b, enc(t, meta)...)
+		return append(b, logBody(t, "x")...)
+	}
+	noMeta := append(append([]byte{0x92, 0x91}, eventTime(1700000000, 0)...), logBody(t, "x")...)
+
+	res := Chunk(concat(
+		withMeta(map[string]any{"otlp": map[string]any{"severity_text": "ERROR"}}),
+		legacyRecord(eventTime(1700000000, 0), logBody(t, "x")),
+		noMeta,
+		withMeta("not a map"),
+	))
+	if len(res.Records) != 4 || res.SkippedTotal() != 0 {
+		t.Fatalf("got %d records, %d skipped, want 4 and 0", len(res.Records), res.SkippedTotal())
+	}
+	otlp, ok := res.Records[0].Metadata["otlp"].(map[any]any)
+	if !ok || otlp["severity_text"] != "ERROR" {
+		t.Errorf("metadata = %#v", res.Records[0].Metadata)
+	}
+	for i, r := range res.Records[1:] {
+		if r.Metadata != nil {
+			t.Errorf("record %d: metadata = %#v, want nil", i+1, r.Metadata)
+		}
+	}
+}

@@ -146,7 +146,7 @@ func Chunk(b []byte) Result {
 			return res
 		}
 
-		ts, body, reason := parseRecord(v)
+		ts, meta, body, reason := parseRecord(v)
 		kind := classify(ts)
 
 		switch {
@@ -161,46 +161,50 @@ func Chunk(b []byte) Result {
 			droppingGroup = true
 		case kind == groupStart:
 			droppingGroup = false
-			res.Records = append(res.Records, convert.DecodedRecord{Timestamp: ts, Record: body})
+			res.Records = append(res.Records, convert.DecodedRecord{Timestamp: ts, Metadata: meta, Record: body})
 		case reason != "":
 			res.Skipped[reason]++
 		case droppingGroup:
 			res.Skipped[ReasonInvalidGroupStart]++
 		default:
-			res.Records = append(res.Records, convert.DecodedRecord{Timestamp: ts, Record: body})
+			res.Records = append(res.Records, convert.DecodedRecord{Timestamp: ts, Metadata: meta, Record: body})
 		}
 	}
 }
 
 // parseRecord validates one decoded element. It returns the normalized
 // timestamp whenever it can read one, even if the record is otherwise
-// malformed, so the caller can still recognise group markers. reason is
-// empty for a valid record.
-func parseRecord(v any) (ts any, body map[any]any, reason string) {
+// malformed, so the caller can still recognise group markers. meta is the
+// v2 metadata map, or nil. reason is empty for a valid record.
+func parseRecord(v any) (ts any, meta, body map[any]any, reason string) {
 	arr, ok := v.([]any)
 	if !ok || len(arr) != 2 {
-		return nil, nil, ReasonInvalidRecord
+		return nil, nil, nil, ReasonInvalidRecord
 	}
 
 	rawTS := arr[0]
 	if header, ok := arr[0].([]any); ok {
-		// v2 header [ts, metadata]. The metadata is not used yet, so a header
-		// without it is accepted.
+		// v2 header [ts, metadata]. The metadata is optional: a header
+		// without it, or with a metadata value that is not a map, is
+		// accepted with meta nil.
 		if len(header) == 0 {
-			return nil, nil, ReasonInvalidTimestamp
+			return nil, nil, nil, ReasonInvalidTimestamp
 		}
 		rawTS = header[0]
+		if len(header) > 1 {
+			meta, _ = header[1].(map[any]any)
+		}
 	}
 	ts, ok = normalizeTimestamp(rawTS)
 	if !ok {
-		return nil, nil, ReasonInvalidTimestamp
+		return nil, nil, nil, ReasonInvalidTimestamp
 	}
 
 	body, ok = arr[1].(map[any]any)
 	if !ok {
-		return ts, nil, ReasonBodyNotMap
+		return ts, nil, nil, ReasonBodyNotMap
 	}
-	return ts, body, ""
+	return ts, meta, body, ""
 }
 
 // normalizeTimestamp converts the timestamp forms that Fluent Bit and the
