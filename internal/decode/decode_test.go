@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,8 +90,8 @@ func concat(parts ...[]byte) []byte {
 func bodies(res Result) []string {
 	var out []string
 	for _, r := range res.Records {
-		if v, ok := r.Record["log"].([]byte); ok {
-			out = append(out, string(v))
+		if v, ok := r.Record["log"].(string); ok {
+			out = append(out, v)
 		}
 	}
 	return out
@@ -388,5 +389,62 @@ func TestLogAttrs(t *testing.T) {
 		if got := a.String(); got != want[i] {
 			t.Fatalf("attr %d: got %q, want %q", i, got, want[i])
 		}
+	}
+}
+
+// TestChunkStringsSurviveConvert verifies that msgpack strings reach convert
+// as Go strings: convert reads scope name/version, severity_text, trace_id
+// and span_id only from string values, so as []byte they were dropped.
+func TestChunkStringsSurviveConvert(t *testing.T) {
+	start := v2Record(t, eventTime(groupStartSec, 0), enc(t, map[string]any{
+		"scope": map[string]any{"name": "lib-x", "version": "1.2.3"},
+	}))
+	rec := v2Record(t, eventTime(1700000000, 0), enc(t, map[string]any{
+		"log":           "hello",
+		"severity_text": "WARN",
+		"trace_id":      "5b8efff798038103d269b633813fc60c",
+		"span_id":       "eee19b7ec3c1b174",
+	}))
+	res := Chunk(concat(start, rec, groupEndRec(t)))
+	logs := convert.ProcessRecords(res.Records, nil)
+
+	sl := logs.ResourceLogs().At(0).ScopeLogs().At(0)
+	if got := sl.Scope().Name() + " " + sl.Scope().Version(); got != "lib-x 1.2.3" {
+		t.Errorf("scope = %q, want %q", got, "lib-x 1.2.3")
+	}
+	lr := sl.LogRecords().At(0)
+	if got := lr.SeverityText(); got != "WARN" {
+		t.Errorf("severity_text = %q, want WARN", got)
+	}
+	if got := lr.TraceID().String(); got != "5b8efff798038103d269b633813fc60c" {
+		t.Errorf("trace_id = %q", got)
+	}
+	if got := lr.SpanID().String(); got != "eee19b7ec3c1b174" {
+		t.Errorf("span_id = %q", got)
+	}
+	if got := lr.Body().Str(); got != "hello" {
+		t.Errorf("body = %q, want hello", got)
+	}
+}
+
+// TestChunkStrAndBin verifies the msgpack formats Fluent Bit writes (str8/16
+// and bin): str decodes as string, bin stays []byte.
+func TestChunkStrAndBin(t *testing.T) {
+	long := strings.Repeat("s", 40) // str8
+	var body []byte
+	h := &codec.MsgpackHandle{WriteExt: true}
+	if err := codec.NewEncoderBytes(&body, h).Encode(map[string]any{"str": long, "bin": []byte{0xde, 0xad}}); err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	res := Chunk(v2Record(t, eventTime(1700000000, 0), body))
+	if len(res.Records) != 1 {
+		t.Fatalf("got %d records", len(res.Records))
+	}
+	r := res.Records[0].Record
+	if v, ok := r["str"].(string); !ok || v != long {
+		t.Errorf("str = %#v, want string", r["str"])
+	}
+	if v, ok := r["bin"].([]byte); !ok || len(v) != 2 {
+		t.Errorf("bin = %#v, want []byte", r["bin"])
 	}
 }
