@@ -9,6 +9,7 @@
 package convert
 
 import (
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -116,6 +117,11 @@ func populateLogRecord(lr plog.LogRecord, ts any, record map[any]any, resource p
 		lr.SetTimestamp(pcommon.NewTimestampFromTime(time.Unix(int64(t), 0))) // #nosec G115 -- t is a Fluent Bit uint64 timestamp (Unix seconds), safe within int64 range
 	}
 
+	// level fills in the severity text and number that the record does not
+	// set itself, so the result does not depend on map iteration order.
+	var level string
+	hasText, hasNumber := false, false
+
 	for k, v := range record {
 		key, ok := k.(string)
 		if !ok {
@@ -128,27 +134,30 @@ func populateLogRecord(lr plog.LogRecord, ts any, record map[any]any, resource p
 		case "severity_number":
 			if n, ok := toInt(v); ok {
 				lr.SetSeverityNumber(plog.SeverityNumber(n))
+				hasNumber = true
 			}
 		case "severity_text":
 			if s, ok := v.(string); ok {
 				lr.SetSeverityText(s)
+				hasText = true
 			}
 		case "level":
-			switch s := v.(type) {
-			case string:
-				lr.SetSeverityText(s)
-				lr.SetSeverityNumber(levelToSeverityNumber(s))
-			case []byte:
-				lr.SetSeverityText(string(s))
-				lr.SetSeverityNumber(levelToSeverityNumber(string(s)))
+			if s, ok := v.(string); ok {
+				level = s
 			}
 		case "trace_id":
-			if s, ok := v.(string); ok {
-				lr.SetTraceID(traceIDFromHex(s))
+			var id pcommon.TraceID
+			if s, ok := v.(string); ok && hexID(s, id[:]) {
+				lr.SetTraceID(id)
+			} else {
+				setAttributeValue(lr.Attributes(), key, v)
 			}
 		case "span_id":
-			if s, ok := v.(string); ok {
-				lr.SetSpanID(spanIDFromHex(s))
+			var id pcommon.SpanID
+			if s, ok := v.(string); ok && hexID(s, id[:]) {
+				lr.SetSpanID(id)
+			} else {
+				setAttributeValue(lr.Attributes(), key, v)
 			}
 		default:
 			if _, ok := resourceAttrs[key]; ok {
@@ -156,6 +165,15 @@ func populateLogRecord(lr plog.LogRecord, ts any, record map[any]any, resource p
 			} else {
 				setAttributeValue(lr.Attributes(), key, v)
 			}
+		}
+	}
+
+	if level != "" {
+		if !hasText {
+			lr.SetSeverityText(level)
+		}
+		if !hasNumber {
+			lr.SetSeverityNumber(levelToSeverityNumber(level))
 		}
 	}
 }
@@ -257,45 +275,13 @@ func toInt(v any) (int32, bool) {
 	}
 }
 
-func traceIDFromHex(s string) pcommon.TraceID {
-	var tid pcommon.TraceID
-
-	if len(s) == 32 {
-		for i := range 16 {
-			tid[i] = hexToByte(s[i*2], s[i*2+1])
-		}
+// hexID decodes s into dst if s is exactly 2*len(dst) hex digits.
+func hexID(s string, dst []byte) bool {
+	if len(s) != 2*len(dst) {
+		return false
 	}
-
-	return tid
-}
-
-func spanIDFromHex(s string) pcommon.SpanID {
-	var sid pcommon.SpanID
-
-	if len(s) == 16 {
-		for i := range 8 {
-			sid[i] = hexToByte(s[i*2], s[i*2+1])
-		}
-	}
-
-	return sid
-}
-
-func hexToByte(hi, lo byte) byte {
-	return (hexVal(hi) << 4) | hexVal(lo)
-}
-
-func hexVal(b byte) byte {
-	switch {
-	case b >= '0' && b <= '9':
-		return b - '0'
-	case b >= 'a' && b <= 'f':
-		return b - 'a' + 10
-	case b >= 'A' && b <= 'F':
-		return b - 'A' + 10
-	default:
-		return 0
-	}
+	_, err := hex.Decode(dst, []byte(s))
+	return err == nil
 }
 
 func levelToSeverityNumber(level string) plog.SeverityNumber {

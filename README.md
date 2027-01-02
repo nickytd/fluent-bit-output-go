@@ -31,9 +31,11 @@ into a shared volume for a co-located `fluent-bit` container to load with `-e`.
   - `severity_number` → `LogRecord.SeverityNumber`
   - `severity_text` → `LogRecord.SeverityText`
   - `level` → both severity text and severity number (via a level-to-number
-    lookup: `debug`/`info`/`warn`/`error`/…)
-  - `trace_id` (hex string) → `LogRecord.TraceID`
-  - `span_id` (hex string) → `LogRecord.SpanID`
+    lookup: `debug`/`info`/`warn`/`error`/…), each only if the record does
+    not set `severity_text` / `severity_number` itself
+  - `trace_id` (32 hex digits) → `LogRecord.TraceID`
+  - `span_id` (16 hex digits) → `LogRecord.SpanID`; a `trace_id` or `span_id`
+    in any other form is kept as an attribute
   - everything else → `LogRecord.Attributes`
 - **Resource attribute promotion** via `resource_attributes` — a
   comma-separated list of record field names to route to OTLP resource

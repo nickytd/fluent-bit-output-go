@@ -55,9 +55,13 @@ const (
 
 // handle is shared by all decoders. A configured handle is safe for
 // concurrent use. Fluent Bit's EventTime is msgpack ext type 0, decoded
-// into output.FLBTime as output.NewDecoder does.
+// into output.FLBTime as output.NewDecoder does. WriteExt selects the current
+// msgpack spec, which tells str from bin: str decodes as string (convert
+// reads scope name, severity_text, trace_id, ... only from strings) and bin
+// stays []byte. The default decodes both as []byte.
 var handle = func() *codec.MsgpackHandle {
 	h := new(codec.MsgpackHandle)
+	h.WriteExt = true
 	if err := h.SetBytesExt(reflect.TypeFor[output.FLBTime](), 0, &output.FLBTime{}); err != nil {
 		panic(fmt.Sprintf("decode: register EventTime ext: %v", err))
 	}

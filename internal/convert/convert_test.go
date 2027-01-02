@@ -86,14 +86,12 @@ func TestProcessRecords_OTelFields(t *testing.T) {
 		t.Errorf("expected severity_text=INFO, got %s", lr.SeverityText())
 	}
 
-	expectedTraceID := traceIDFromHex("0af7651916cd43dd8448eb211c80319c")
-	if lr.TraceID() != expectedTraceID {
-		t.Errorf("trace_id mismatch: got %v", lr.TraceID())
+	if got := lr.TraceID().String(); got != "0af7651916cd43dd8448eb211c80319c" {
+		t.Errorf("trace_id mismatch: got %v", got)
 	}
 
-	expectedSpanID := spanIDFromHex("b7ad6b7169203331")
-	if lr.SpanID() != expectedSpanID {
-		t.Errorf("span_id mismatch: got %v", lr.SpanID())
+	if got := lr.SpanID().String(); got != "b7ad6b7169203331" {
+		t.Errorf("span_id mismatch: got %v", got)
 	}
 }
 
@@ -254,40 +252,68 @@ func TestProcessRecords_EmptyBatch(t *testing.T) {
 	}
 }
 
-func TestTraceIDFromHex(t *testing.T) {
+func TestHexID(t *testing.T) {
 	tests := []struct {
-		input    string
-		wantZero bool
+		input string
+		size  int
+		want  bool
 	}{
-		{"0af7651916cd43dd8448eb211c80319c", false},
-		{"short", true},
-		{"", true},
+		{"0af7651916cd43dd8448eb211c80319c", 16, true},
+		{"0AF7651916CD43DD8448EB211C80319C", 16, true},
+		{"b7ad6b7169203331", 8, true},
+		{"zzzzzzzzzzzzzzzzzzzz5b8efff79803", 16, false},
+		{"req-1234-abcd-xy", 8, false},
+		{"5b8efff7-9803-8103-d269-b633813fc60c", 16, false},
+		{"short", 16, false},
+		{"", 8, false},
 	}
 	for _, tt := range tests {
-		tid := traceIDFromHex(tt.input)
-
-		isZero := tid == pcommon.TraceID{}
-		if isZero != tt.wantZero {
-			t.Errorf("traceIDFromHex(%q): isZero=%v, want %v", tt.input, isZero, tt.wantZero)
+		dst := make([]byte, tt.size)
+		if got := hexID(tt.input, dst); got != tt.want {
+			t.Errorf("hexID(%q, %d) = %v, want %v", tt.input, tt.size, got, tt.want)
 		}
 	}
 }
 
-func TestSpanIDFromHex(t *testing.T) {
-	tests := []struct {
-		input    string
-		wantZero bool
-	}{
-		{"b7ad6b7169203331", false},
-		{"short", true},
-		{"", true},
+// TestProcessRecords_InvalidTraceContextKept verifies that a trace_id or
+// span_id that is not valid hex of the right length sets no ID and is kept
+// as an attribute, instead of becoming a made-up ID or being lost.
+func TestProcessRecords_InvalidTraceContextKept(t *testing.T) {
+	const uuid = "5b8efff7-9803-8103-d269-b633813fc60c"
+	rec := DecodedRecord{
+		Timestamp: uint64(1700000000),
+		Record:    map[any]any{"log": "x", "trace_id": uuid, "span_id": "req-1234-abcd-xy"},
 	}
-	for _, tt := range tests {
-		sid := spanIDFromHex(tt.input)
+	lr := ProcessRecords([]DecodedRecord{rec}, nil).ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	if !lr.TraceID().IsEmpty() || !lr.SpanID().IsEmpty() {
+		t.Errorf("trace_id %v span_id %v, want both empty", lr.TraceID(), lr.SpanID())
+	}
+	if v, ok := lr.Attributes().Get("trace_id"); !ok || v.Str() != uuid {
+		t.Errorf("trace_id attribute = %v, %v", v, ok)
+	}
+	if v, ok := lr.Attributes().Get("span_id"); !ok || v.Str() != "req-1234-abcd-xy" {
+		t.Errorf("span_id attribute = %v, %v", v, ok)
+	}
+}
 
-		isZero := sid == pcommon.SpanID{}
-		if isZero != tt.wantZero {
-			t.Errorf("spanIDFromHex(%q): isZero=%v, want %v", tt.input, isZero, tt.wantZero)
+// TestProcessRecords_SeverityTextBeatsLevel verifies that an explicit
+// severity_text or severity_number wins over the one derived from level,
+// whatever the map iteration order.
+func TestProcessRecords_SeverityTextBeatsLevel(t *testing.T) {
+	for range 50 {
+		rec := DecodedRecord{
+			Timestamp: uint64(1700000000),
+			Record:    map[any]any{"log": "x", "severity_text": "WARN", "level": "error"},
+		}
+		lr := ProcessRecords([]DecodedRecord{rec}, nil).ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+		if lr.SeverityText() != "WARN" || lr.SeverityNumber() != plog.SeverityNumberError {
+			t.Fatalf("severity = %q %d, want WARN and ERROR (number from level)", lr.SeverityText(), lr.SeverityNumber())
+		}
+
+		rec.Record = map[any]any{"log": "x", "severity_number": int64(13), "level": "error"}
+		lr = ProcessRecords([]DecodedRecord{rec}, nil).ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+		if lr.SeverityText() != "error" || lr.SeverityNumber() != plog.SeverityNumberWarn {
+			t.Fatalf("severity = %q %d, want error and WARN (text from level)", lr.SeverityText(), lr.SeverityNumber())
 		}
 	}
 }
